@@ -11,6 +11,7 @@ from typing import Any
 
 from meetnote.audio import AudioRecorder, list_audio_devices
 from meetnote.config import AppConfig, ConfigManager
+from meetnote.platform import get_platform_backend
 from meetnote.models import (
     AudioDevice,
     Meeting,
@@ -106,6 +107,13 @@ class MeetNoteService:
 
     def list_providers(self) -> list[ProviderInfo]:
         return self.providers.list_all(self.config)
+
+    def doctor(self) -> dict[str, Any]:
+        info = get_platform_backend().doctor()
+        info["config_path"] = str(self.config_manager.path)
+        info["data_dir"] = str(self.config.data_path)
+        info["providers"] = [p.model_dump(mode="json") for p in self.list_providers()]
+        return info
 
     # ------------------------------------------------------------------
     # Recording

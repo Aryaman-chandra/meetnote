@@ -12,15 +12,15 @@ from pydantic import BaseModel, Field
 
 
 def default_data_dir() -> Path:
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
-    return base / "meetnote"
+    from meetnote.platform import get_platform_backend
+
+    return get_platform_backend().default_data_dir()
 
 
 def default_config_path() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "meetnote" / "config.toml"
+    from meetnote.platform import get_platform_backend
+
+    return get_platform_backend().default_config_path()
 
 
 class ServerConfig(BaseModel):
@@ -91,6 +91,11 @@ class ProcessingConfig(BaseModel):
     auto_transcribe_only: bool = True  # When auto-processing, stop after transcript if llm.provider == "none"
 
 
+class HotkeyConfig(BaseModel):
+    toggle_recording: str = "<alt>+<shift>+r"
+    open_ui: str = "<alt>+<shift>+m"
+
+
 class AppConfig(BaseModel):
     data_dir: str = Field(default_factory=lambda: str(default_data_dir()))
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -99,6 +104,7 @@ class AppConfig(BaseModel):
     diarization: DiarizationConfig = Field(default_factory=DiarizationConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     processing: ProcessingConfig = Field(default_factory=ProcessingConfig)
+    hotkey: HotkeyConfig = Field(default_factory=HotkeyConfig)
 
     @property
     def data_path(self) -> Path:

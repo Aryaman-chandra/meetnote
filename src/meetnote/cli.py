@@ -57,14 +57,10 @@ def _daemon_is_up(base_url: str) -> bool:
 def _ensure_daemon_running(base_url: str, host: str, port: int) -> None:
     if _daemon_is_up(base_url):
         return
-    # Spawn detached background daemon so recording survives after the hotkey command exits
-    subprocess.Popen(
-        [sys.executable, "-m", "meetnote", "daemon", "--host", host, "--port", str(port)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    # Spawn detached background daemon using OS-appropriate process flags
+    from meetnote.platform import get_platform_backend
+
+    get_platform_backend().spawn_detached_daemon(sys.executable, host, port)
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if _daemon_is_up(base_url):
@@ -152,8 +148,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("meeting_id")
 
     # System / Daemon / GUI / MCP commands
-    sub.add_parser("devices", help="List PipeWire/PulseAudio microphones and speaker monitors")
+    sub.add_parser("devices", help="List available microphones and speaker monitors for your OS")
     sub.add_parser("providers", help="List configured STT, Diarization, and LLM providers")
+
+    p_doc = sub.add_parser("doctor", help="Diagnose OS audio backend, ffmpeg, devices, and setup hints")
+    p_doc.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_hk = sub.add_parser("hotkey", help="Run cross-platform global hotkey listener (macOS, Windows, X11)")
+    p_hk.add_argument("--toggle", help="Shortcut to toggle recording (default from config.toml)")
+    p_hk.add_argument("--ui", help="Shortcut to open Web GUI (default from config.toml)")
 
     p_cfg = sub.add_parser("config", help="Show config file path and current settings")
     p_cfg.add_argument("--init", action="store_true", help="Create default config.toml if missing")
@@ -206,6 +209,35 @@ def main(argv: list[str] | None = None) -> int:
             from meetnote.mcp_server import run_mcp_stdio
 
             run_mcp_stdio()
+            return 0
+
+        if args.command == "hotkey":
+            from meetnote.hotkey import run_hotkey_listener
+
+            run_hotkey_listener(toggle_shortcut=args.toggle, ui_shortcut=args.ui)
+            return 0
+
+        if args.command == "doctor":
+            from meetnote.service import MeetNoteService
+
+            info = MeetNoteService(cfg_mgr).doctor()
+            if args.json:
+                print(json.dumps(info, indent=2))
+                return 0
+            print(f"OS:               {info['os']}")
+            print(f"Audio backend:    {info.get('audio_backend', 'unknown')}")
+            print(f"ffmpeg available: {'yes' if info['ffmpeg_available'] else 'NO'}")
+            print(f"Microphones:      {info['mic_count']} (default: {info['default_mic']})")
+            print(f"Speaker monitors: {info['monitor_count']} (default: {info['default_system_monitor']})")
+            print(f"Config path:      {info['config_path']}")
+            print(f"Data directory:   {info['data_dir']}")
+            hints = info.get("hints") or []
+            if hints:
+                print("\nSetup Hints:")
+                for h in hints:
+                    print(f"  - {h}")
+            else:
+                print("\nAll OS prerequisites look good!")
             return 0
 
         if args.command == "ui":

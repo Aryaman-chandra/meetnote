@@ -1,10 +1,9 @@
-"""Dual-track PipeWire / PulseAudio capture service for MeetNote."""
+"""Cross-platform dual-track audio capture service for MeetNote."""
 
 from __future__ import annotations
 
 import logging
 import shutil
-import signal
 import struct
 import subprocess
 import threading
@@ -16,6 +15,7 @@ from pathlib import Path
 
 from meetnote.config import AudioConfig
 from meetnote.models import AudioDevice, RecordingStatus, utc_now
+from meetnote.platform import PlatformBackend, TrackCaptureHandle, get_platform_backend
 
 logger = logging.getLogger(__name__)
 
@@ -26,121 +26,43 @@ def send_notification(
     *,
     enabled: bool = True,
     urgency: str = "normal",
+    backend: PlatformBackend | None = None,
 ) -> None:
-    """Fire-and-forget desktop notification via notify-send."""
-    if not enabled or not shutil.which("notify-send"):
-        return
-    try:
-        subprocess.Popen(
-            [
-                "notify-send",
-                "-a",
-                "MeetNote",
-                "-u",
-                urgency,
-                title,
-                body,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        pass
+    """Send an OS-native desktop notification (notify-send / osascript / Windows Toast)."""
+    (backend or get_platform_backend()).send_notification(
+        title, body, enabled=enabled, urgency=urgency
+    )
 
 
-def _run_pactl(*args: str) -> str:
-    if not shutil.which("pactl"):
-        return ""
-    try:
-        proc = subprocess.run(
-            ["pactl", *args],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        return proc.stdout.strip() if proc.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+def get_default_mic_device(backend: PlatformBackend | None = None) -> str | None:
+    return (backend or get_platform_backend()).get_default_mic_device()
 
 
-def get_default_mic_device() -> str | None:
-    val = _run_pactl("get-default-source")
-    if val:
-        return val
-    # Fallback parsing `pactl info`
-    for line in _run_pactl("info").splitlines():
-        if line.startswith("Default Source:"):
-            return line.split(":", 1)[1].strip()
-    return None
+def get_default_system_monitor(backend: PlatformBackend | None = None) -> str | None:
+    return (backend or get_platform_backend()).get_default_system_monitor()
 
 
-def get_default_system_monitor() -> str | None:
-    sink = _run_pactl("get-default-sink")
-    if not sink:
-        for line in _run_pactl("info").splitlines():
-            if line.startswith("Default Sink:"):
-                sink = line.split(":", 1)[1].strip()
-                break
-    return f"{sink}.monitor" if sink else None
-
-
-def list_audio_devices() -> list[AudioDevice]:
-    """List available PipeWire/PulseAudio microphones and speaker monitor sources."""
-    default_source = get_default_mic_device()
-    default_monitor = get_default_system_monitor()
-    raw = _run_pactl("list", "sources")
-    if not raw:
-        return []
-
-    devices: list[AudioDevice] = []
-    current: dict[str, str] = {}
-
-    def flush() -> None:
-        name = current.get("Name")
-        if not name:
-            return
-        is_monitor = name.endswith(".monitor") or "Monitor of" in current.get("Description", "")
-        kind = "monitor" if is_monitor else "source"
-        is_default = (name == default_monitor) if is_monitor else (name == default_source)
-        devices.append(
-            AudioDevice(
-                name=name,
-                description=current.get("Description", name),
-                kind=kind,
-                state=current.get("State", "UNKNOWN"),
-                is_default=is_default,
-            )
-        )
-
-    for line in raw.splitlines():
-        if line.startswith("Source #"):
-            flush()
-            current = {}
-            continue
-        stripped = line.strip()
-        for key in ("State:", "Name:", "Description:"):
-            if stripped.startswith(key):
-                current[key[:-1]] = stripped[len(key) :].strip()
-                break
-    flush()
-    return devices
+def list_audio_devices(backend: PlatformBackend | None = None) -> list[AudioDevice]:
+    """List available microphones and speaker loopback/monitor sources for the current OS."""
+    return (backend or get_platform_backend()).list_audio_devices()
 
 
 def resolve_capture_devices(
     mic_override: str | None,
     system_override: str | None,
     audio_cfg: AudioConfig,
+    backend: PlatformBackend | None = None,
 ) -> tuple[str | None, str | None]:
-    """Resolve 'default' placeholders to concrete PipeWire/PulseAudio device names."""
+    """Resolve 'default' placeholders to concrete OS audio device identifiers."""
+    plat = backend or get_platform_backend()
     mic_req = (mic_override or audio_cfg.mic_device or "default").strip()
     sys_req = (system_override or audio_cfg.system_device or "default").strip()
 
     mic_dev = None if mic_req.lower() == "none" else (
-        get_default_mic_device() if mic_req.lower() == "default" else mic_req
+        plat.get_default_mic_device() if mic_req.lower() == "default" else mic_req
     )
     sys_dev = None if sys_req.lower() == "none" else (
-        get_default_system_monitor() if sys_req.lower() == "default" else sys_req
+        plat.get_default_system_monitor() if sys_req.lower() == "default" else sys_req
     )
     return mic_dev, sys_dev
 
@@ -228,8 +150,16 @@ def build_mixed_audio(
             str(output_path),
         ]
 
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            creationflags=flags,
+        )
         if res.returncode == 0 and output_path.exists():
             return output_path
         logger.warning("Failed to build mixed audio: %s", res.stderr.strip())
@@ -249,16 +179,25 @@ class _ActiveRecording:
     mic_path: Path | None
     system_path: Path | None
     mixed_path: Path | None
-    processes: dict[str, subprocess.Popen[bytes]] = field(default_factory=dict)
+    handles: dict[str, TrackCaptureHandle] = field(default_factory=dict)
 
 
 class AudioRecorder:
-    """Thread-safe dual-track audio recorder backed by ffmpeg / PulseAudio-PipeWire."""
+    """Thread-safe cross-platform dual-track audio recorder."""
 
-    def __init__(self, audio_cfg: AudioConfig) -> None:
+    def __init__(
+        self,
+        audio_cfg: AudioConfig,
+        backend: PlatformBackend | None = None,
+    ) -> None:
         self.audio_cfg = audio_cfg
+        self._backend = backend
         self._lock = threading.RLock()
         self._active: _ActiveRecording | None = None
+
+    @property
+    def backend(self) -> PlatformBackend:
+        return self._backend or get_platform_backend()
 
     def update_config(self, audio_cfg: AudioConfig) -> None:
         with self._lock:
@@ -279,35 +218,6 @@ class AudioRecorder:
                 system_device=self._active.system_device,
             )
 
-    def _spawn_ffmpeg_capture(self, device: str, output_path: Path) -> subprocess.Popen[bytes]:
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "pulse",
-            "-fragment_size",
-            "1024",
-            "-i",
-            device,
-            "-ac",
-            str(self.audio_cfg.channels),
-            "-ar",
-            str(self.audio_cfg.sample_rate),
-            "-c:a",
-            "pcm_s16le",
-            "-y",
-            str(output_path),
-        ]
-        return subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-
     def start(
         self,
         meeting_id: str,
@@ -321,15 +231,14 @@ class AudioRecorder:
                 raise RuntimeError(
                     f"Already recording meeting '{self._active.title}' ({self._active.meeting_id})"
                 )
-            if not shutil.which("ffmpeg"):
-                raise RuntimeError("ffmpeg is required for audio recording but was not found in PATH")
 
+            plat = self.backend
             resolved_mic, resolved_sys = resolve_capture_devices(
-                mic_device, system_device, self.audio_cfg
+                mic_device, system_device, self.audio_cfg, backend=plat
             )
             if not resolved_mic and not resolved_sys:
                 raise RuntimeError(
-                    "No PipeWire/PulseAudio microphone or speaker monitor found. Check `pactl list sources`."
+                    f"No microphone or speaker loopback found on {plat.os_name}. Run `meetnote doctor` to inspect audio setup."
                 )
 
             meeting_dir.mkdir(parents=True, exist_ok=True)
@@ -337,32 +246,42 @@ class AudioRecorder:
             sys_path = (meeting_dir / "system.wav") if resolved_sys else None
             mixed_path = meeting_dir / "mixed.opus"
 
-            processes: dict[str, subprocess.Popen[bytes]] = {}
+            handles: dict[str, TrackCaptureHandle] = {}
             started_at = utc_now()
             mono_start = time.monotonic()
 
             try:
                 if resolved_mic and mic_path:
-                    processes["mic"] = self._spawn_ffmpeg_capture(resolved_mic, mic_path)
+                    handles["mic"] = plat.start_track_capture(
+                        resolved_mic,
+                        "source",
+                        mic_path,
+                        sample_rate=self.audio_cfg.sample_rate,
+                        channels=self.audio_cfg.channels,
+                    )
                 if resolved_sys and sys_path:
-                    processes["system"] = self._spawn_ffmpeg_capture(resolved_sys, sys_path)
+                    handles["system"] = plat.start_track_capture(
+                        resolved_sys,
+                        "monitor",
+                        sys_path,
+                        sample_rate=self.audio_cfg.sample_rate,
+                        channels=self.audio_cfg.channels,
+                    )
             except Exception:
-                for p in processes.values():
-                    p.terminate()
+                for h in handles.values():
+                    h.stop(timeout=2.0)
                 raise
 
             # Brief health check so immediate device errors fail fast
             time.sleep(0.15)
             dead_errors = []
-            for track_name, proc in list(processes.items()):
-                if proc.poll() is not None:
-                    err = ""
-                    if proc.stderr:
-                        err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                    dead_errors.append(f"{track_name}: {err or f'exit code {proc.returncode}'}")
-                    processes.pop(track_name, None)
+            for track_name, handle in list(handles.items()):
+                if not handle.is_alive():
+                    dead_errors.append(f"{track_name}: {handle.get_error()}")
+                    handle.stop(timeout=1.0)
+                    handles.pop(track_name, None)
 
-            if not processes:
+            if not handles:
                 raise RuntimeError(f"Failed to start audio capture: {'; '.join(dead_errors)}")
             if dead_errors:
                 logger.warning("One audio track failed to start: %s", "; ".join(dead_errors))
@@ -372,18 +291,18 @@ class AudioRecorder:
                 title=title,
                 started_at=started_at,
                 monotonic_start=mono_start,
-                mic_device=resolved_mic if "mic" in processes else None,
-                system_device=resolved_sys if "system" in processes else None,
-                mic_path=mic_path if "mic" in processes else None,
-                system_path=sys_path if "system" in processes else None,
+                mic_device=resolved_mic if "mic" in handles else None,
+                system_device=resolved_sys if "system" in handles else None,
+                mic_path=mic_path if "mic" in handles else None,
+                system_path=sys_path if "system" in handles else None,
                 mixed_path=mixed_path,
-                processes=processes,
+                handles=handles,
             )
 
             tracks_label = " + ".join(
-                t for t, present in (("Mic", "mic" in processes), ("Speaker", "system" in processes)) if present
+                t for t, present in (("Mic", "mic" in handles), ("Speaker", "system" in handles)) if present
             )
-            send_notification(
+            plat.send_notification(
                 "Recording Started",
                 f"{title} ({tracks_label})",
                 enabled=self.audio_cfg.notify,
@@ -397,28 +316,8 @@ class AudioRecorder:
             rec = self._active
             self._active = None
 
-        # Send SIGINT first so ffmpeg flushes WAV headers cleanly
-        for proc in rec.processes.values():
-            if proc.poll() is None:
-                try:
-                    proc.send_signal(signal.SIGINT)
-                except OSError:
-                    pass
-
-        deadline = time.monotonic() + 5.0
-        for proc in rec.processes.values():
-            remaining = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            finally:
-                if proc.stderr:
-                    proc.stderr.close()
+        for handle in rec.handles.values():
+            handle.stop(timeout=5.0)
 
         ended_at = utc_now()
         wall_duration = max(0.0, time.monotonic() - rec.monotonic_start)
@@ -437,7 +336,7 @@ class AudioRecorder:
             final_mixed = build_mixed_audio(rec.mic_path, rec.system_path, rec.mixed_path)
 
         mins, secs = divmod(int(round(duration)), 60)
-        send_notification(
+        self.backend.send_notification(
             "Recording Saved",
             f"{rec.title} ({mins:02d}:{secs:02d})",
             enabled=self.audio_cfg.notify,

@@ -85,6 +85,10 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     async def list_providers() -> list[dict[str, Any]]:
         return [p.model_dump(mode="json") for p in svc.list_providers()]
 
+    @app.get("/api/doctor")
+    async def doctor() -> dict[str, Any]:
+        return svc.doctor()
+
     # ------------------------------------------------------------------
     # Recording Controls
     # ------------------------------------------------------------------

@@ -1,10 +1,10 @@
 # MeetNote
 
-Local-first Linux meeting recorder, verbatim timestamped transcriber, and structured note taker with a **unified CLI, Web GUI, and two-way MCP server**.
+Cross-platform (**Linux, macOS, Windows**), local-first meeting recorder, verbatim timestamped transcriber, and structured note taker with a **unified CLI, Web GUI, and two-way MCP server**.
 
-- **Works with any meeting platform** (Google Meet, Zoom, Teams, Discord, Slack, browser calls) by recording directly from **PipeWire / PulseAudio**:
+- **Works with any meeting platform** (Google Meet, Zoom, Teams, Discord, Slack, browser calls) by recording directly at the OS audio layer:
   - `mic.wav` → your microphone (`Me`)
-  - `system.wav` → your active speaker output monitor (`Remote` / `Remote 1`, `Remote 2`, …)
+  - `system.wav` → your speaker output loopback (`Remote` / `Remote 1`, `Remote 2`, …)
   - `mixed.opus` → lightweight combined playback file
 - **Zero-duplication architecture**: CLI, Local Web GUI, and MCP Server all call the exact same core service & local daemon, synced live over Server-Sent Events (SSE).
 - **Exact timestamped output** (not just vague summaries): verbatim `[MM:SS - MM:SS]` transcripts + timestamp-cited topic breakdowns, decisions, action items, and open questions.
@@ -12,51 +12,70 @@ Local-first Linux meeting recorder, verbatim timestamped transcriber, and struct
 
 ---
 
-## Quick Start
+## OS Setup & Quick Start
 
-### 1. Install dependencies (using `uv`)
-
+### Linux (PipeWire / PulseAudio)
+Prerequisites: `ffmpeg`, `pactl` (`pipewire-pulse` or `pulseaudio-utils`), `notify-send` (`libnotify`).
 ```bash
-cd /home/aryaman/Desktop/Programing/meetnote
-
-# Core (daemon, CLI, Web GUI, MCP server, API providers)
-uv sync
-
-# Recommended: add local CPU-optimized faster-whisper (CTranslate2 int8 + Silero VAD)
-uv sync --extra local-stt
-
-# Optional: add fast CPU remote-speaker diarization (numpy + scipy)
-uv sync --extra local-stt --extra diarize-light
-
-# Optional: install `meetnote` globally so Hyprland keybindings & MCP clients find it in PATH
 uv tool install --editable ".[local-stt,diarize-light]"
-```
-
-System packages needed (already installed on your Arch setup): `ffmpeg`, `pactl` (PipeWire/PulseAudio), `notify-send`.
-
-### 2. Initialize config & inspect audio devices
-
-```bash
+meetnote doctor
 meetnote config --init
-meetnote devices
-meetnote providers
 ```
 
-Config lives at `~/.config/meetnote/config.toml`. Recordings & notes live in clean per-meeting folders under `~/.local/share/meetnote/meetings/` indexed with SQLite FTS5.
+### macOS (AVFoundation + BlackHole Loopback)
+Prerequisites: `brew install ffmpeg blackhole-2ch`
+1. Open **Audio MIDI Setup** → click **+** → **Create Multi-Output Device** → check your headphones/speakers AND **BlackHole 2ch** → set it as your system output.
+2. Install MeetNote (with optional global hotkey listener):
+```bash
+uv tool install --editable ".[local-stt,diarize-light,hotkey]"
+meetnote doctor
+meetnote config --init
+meetnote hotkey   # Alt+Shift+R toggles recording, Alt+Shift+M opens Web GUI
+```
+3. Optional auto-start LaunchAgent:
+```bash
+cp contrib/macos/com.meetnote.daemon.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.meetnote.daemon.plist
+```
+
+### Windows 10 / 11 (Native WASAPI Loopback — Zero Virtual Cables!)
+Prerequisites: `winget install Gyan.FFmpeg` (for `mixed.opus` playback generation).
+```powershell
+uv tool install --editable ".[local-stt,diarize-light,windows,hotkey]"
+meetnote doctor
+meetnote config --init
+meetnote hotkey   # Alt+Shift+R toggles recording, Alt+Shift+M opens Web GUI
+```
+Optional auto-start at login:
+```powershell
+.\contrib\windows\install-startup.ps1 -WithHotkey
+```
+
+### Config & Data Locations
+- **Linux:** `~/.config/meetnote/config.toml` & `~/.local/share/meetnote`
+- **macOS:** `~/Library/Application Support/MeetNote/config.toml` & `.../data`
+- **Windows:** `%APPDATA%\MeetNote\config.toml` & `%LOCALAPPDATA%\MeetNote`
+
+*(Override anywhere with `MEETNOTE_CONFIG` and `MEETNOTE_DATA_DIR`.)*
 
 ---
 
 ## Everyday Usage (CLI & Web GUI)
 
 ```bash
-# Toggle recording ON/OFF (auto-starts background daemon + sends desktop notification)
+# Inspect OS audio backend, devices, and setup status
+meetnote doctor
+meetnote devices
+meetnote providers
+
+# Toggle recording ON/OFF (auto-starts background daemon + OS notification)
 meetnote toggle
 
 # Or explicitly start/stop
 meetnote start --title "Backend Architecture Sync"
 meetnote stop
 
-# Check status (or Waybar JSON)
+# Check status (or Waybar JSON on Linux)
 meetnote status
 meetnote status --waybar
 
@@ -76,7 +95,7 @@ meetnote rename-speaker latest "Remote 1" "Alex"
 # Full-text search across every meeting
 meetnote search "authentication"
 
-# Launch the Local Web GUI (http://127.0.0.1:8765)
+# Open the Local Web GUI (http://127.0.0.1:8765)
 meetnote ui
 ```
 
@@ -101,13 +120,6 @@ MeetNote exposes an **MCP Server** over both:
 }
 ```
 
-### Example Agent Workflow
-
-1. Press your Hyprland hotkey (`meetnote toggle`) before and after a call.
-2. Tell your favorite AI agent:
-   > *"Check my latest meeting in MeetNote, transcribe it locally if needed, read the timestamped transcript, extract every topic breakdown, decision, and action item with exact timestamps, and save the notes back using `save_notes`."*
-3. The saved structured breakdown immediately appears in the MeetNote Web GUI (`http://127.0.0.1:8765`), CLI (`meetnote show latest`), `notes.md`, and full-text search!
-
 ### Available MCP Capabilities
 - **Tools:** `get_recording_status`, `start_recording`, `stop_recording`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
 - **Resources:** `meetnote://meetings`, `meetnote://meetings/{id}/transcript`, `meetnote://meetings/{id}/notes`
@@ -115,20 +127,15 @@ MeetNote exposes an **MCP Server** over both:
 
 ---
 
-## Hyprland & Waybar Integration
+## Linux Hyprland, Waybar & systemd Integration
 
-### `~/.config/hypr/hyprland.conf`
-
+### Hyprland (`~/.config/hypr/hyprland.conf` or `keybinding.lua`)
 ```ini
-# Toggle meeting recording (Mic + System Audio)
-bind = SUPER SHIFT, R, exec, meetnote toggle
-
-# Open MeetNote Web GUI
-bind = SUPER SHIFT, M, exec, meetnote ui
+bind = ALT SHIFT, R, exec, meetnote toggle
+bind = ALT SHIFT, M, exec, meetnote ui
 ```
 
 ### Waybar (`~/.config/waybar/config.jsonc`)
-
 ```jsonc
 "custom/meetnote": {
   "exec": "meetnote status --waybar",
@@ -139,8 +146,7 @@ bind = SUPER SHIFT, M, exec, meetnote ui
 }
 ```
 
-### Optional `systemd --user` Daemon
-
+### `systemd --user` Daemon
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/meetnote.service ~/.config/systemd/user/
@@ -150,12 +156,10 @@ systemctl --user enable --now meetnote.service
 
 ---
 
-## Pluggable Model Providers (`~/.config/meetnote/config.toml`)
+## Pluggable Model Providers (`config.toml`)
 
 | Stage | Providers | Notes |
 |---|---|---|
-| **STT** | `faster-whisper`, `whisper-cpp`, `openai-compatible` | `faster-whisper` (`base.en`, `int8`, Silero VAD) is tuned for fast 4-core CPU usage and unloads RAM after transcription. `openai-compatible` works with OpenAI, Groq (`whisper-large-v3-turbo`), or local Whisper servers. |
+| **STT** | `faster-whisper`, `whisper-cpp`, `openai-compatible` | `faster-whisper` (`base.en`, `int8`, Silero VAD) decodes 16 kHz PCM directly without PyAV and unloads RAM after transcription. |
 | **Diarization** | `none`, `lightweight`, `pyannote` | Dual-track already separates `"Me"` vs `"Remote"`. Enable `lightweight` (CPU spectral clustering) or `pyannote` to split `"Remote 1"`, `"Remote 2"`, etc. |
-| **LLM** | `none`, `ollama`, `openai-compatible`, `anthropic`, `mcp-tool` | Default is `none` (MCP Agent workflow). Switch to `ollama` for local models, `openai-compatible` for OpenAI/Gemini/Groq/OpenRouter/LM Studio, `anthropic` for Claude, or `mcp-tool` to call an external MCP tool. |
-
-To add your own custom provider in Python, subclass `STTProvider`, `DiarizationProvider`, or `LLMProvider` in `src/meetnote/providers/base.py` and register it on `ProviderHub`.
+| **LLM** | `none`, `ollama`, `openai-compatible`, `anthropic`, `mcp-tool` | Default is `none` (MCP Agent workflow). Switch to `ollama`, `openai-compatible`, `anthropic`, or `mcp-tool` anytime. |

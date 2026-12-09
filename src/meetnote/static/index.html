@@ -166,11 +166,13 @@
         <h3>2. Streamable HTTP MCP Endpoint (when daemon is running)</h3>
         <pre class="code-block" id="mcpHttpSnippet"></pre>
 
-        <h3>3. Hyprland Keybinding (<code>~/.config/hypr/hyprland.conf</code>)</h3>
-        <pre class="code-block">bind = SUPER SHIFT, R, exec, meetnote toggle
-bind = SUPER SHIFT, M, exec, meetnote ui</pre>
+        <h3>3. Global Keybindings (Linux / macOS / Windows)</h3>
+        <p class="muted"><strong>macOS, Windows, or Linux X11:</strong> run <code>meetnote hotkey</code> (install with <code>uv sync --extra hotkey</code>; defaults: <code>Alt+Shift+R</code> toggle, <code>Alt+Shift+M</code> UI).</p>
+        <p class="muted"><strong>Linux Hyprland:</strong> bind directly in your WM config:</p>
+        <pre class="code-block">bind = ALT SHIFT, R, exec, meetnote toggle
+bind = ALT SHIFT, M, exec, meetnote ui</pre>
 
-        <h3>4. Waybar Recording Indicator</h3>
+        <h3>4. Waybar Recording Indicator (Linux)</h3>
         <pre class="code-block">"custom/meetnote": {
   "exec": "meetnote status --waybar",
   "return-type": "json",
