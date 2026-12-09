@@ -1,0 +1,12 @@
+[Unit]
+Description=MeetNote Local Meeting Recorder & Notes Daemon
+After=pipewire-pulse.service sound.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/meetnote daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

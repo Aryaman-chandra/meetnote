@@ -1,0 +1,286 @@
+"""Unified local FastAPI Daemon serving REST API, SSE live events, Audio streaming, MCP HTTP, and Web GUI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from meetnote.config import AppConfig, ConfigManager
+from meetnote.mcp_server import create_mcp_server
+from meetnote.models import (
+    MeetingStatus,
+    ProcessRequest,
+    RenameSpeakerRequest,
+    SaveNotesRequest,
+    StartRecordingRequest,
+    StopRecordingRequest,
+    UpdateMeetingRequest,
+)
+from meetnote.service import MeetNoteService
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def create_app(service: MeetNoteService | None = None) -> FastAPI:
+    svc = service or MeetNoteService(ConfigManager())
+    mcp = create_mcp_server(service=svc)
+
+    # Expose Streamable HTTP MCP endpoint at /mcp so HTTP-capable agents can connect too
+    mcp_http_app = None
+    try:
+        mcp_http_app = mcp.streamable_http_app(streamable_http_path="/")
+    except Exception as exc:
+        logger.debug("MCP Streamable HTTP app not mounted: %s", exc)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if mcp_http_app is not None and hasattr(mcp, "session_manager"):
+            async with mcp.session_manager.run():
+                yield
+        else:
+            yield
+
+    app = FastAPI(
+        title="MeetNote Local Daemon",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.service = svc
+
+    # ------------------------------------------------------------------
+    # Health, Config, Discovery
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "recording": svc.get_recording_status().is_recording,
+            "mcp_http": mcp_http_app is not None,
+        }
+
+    @app.get("/api/config")
+    async def get_config() -> dict[str, Any]:
+        return svc.get_config().model_dump(mode="json")
+
+    @app.put("/api/config")
+    async def update_config(cfg: AppConfig) -> dict[str, Any]:
+        updated = svc.update_config(cfg)
+        return updated.model_dump(mode="json")
+
+    @app.get("/api/devices")
+    async def list_devices() -> list[dict[str, Any]]:
+        return [d.model_dump(mode="json") for d in svc.list_devices()]
+
+    @app.get("/api/providers")
+    async def list_providers() -> list[dict[str, Any]]:
+        return [p.model_dump(mode="json") for p in svc.list_providers()]
+
+    # ------------------------------------------------------------------
+    # Recording Controls
+    # ------------------------------------------------------------------
+    @app.get("/api/recording/status")
+    async def recording_status() -> dict[str, Any]:
+        return svc.get_recording_status().model_dump(mode="json")
+
+    @app.post("/api/recording/start")
+    async def recording_start(req: StartRecordingRequest | None = None) -> dict[str, Any]:
+        try:
+            return svc.start_recording(req).model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/recording/stop")
+    async def recording_stop(req: StopRecordingRequest | None = None) -> dict[str, Any]:
+        try:
+            return svc.stop_recording(req).model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/recording/toggle")
+    async def recording_toggle(
+        title: str | None = None,
+        auto_process: bool | None = None,
+        skip_llm: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return svc.toggle_recording(
+                title=title, auto_process=auto_process, skip_llm=skip_llm
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Meetings CRUD, Transcripts, Notes, Processing, Export, Audio
+    # ------------------------------------------------------------------
+    @app.get("/api/meetings")
+    async def list_meetings(
+        limit: int = Query(default=50, ge=1, le=500),
+        status: MeetingStatus | None = None,
+    ) -> list[dict[str, Any]]:
+        return [m.model_dump(mode="json") for m in svc.list_meetings(limit=limit, status=status)]
+
+    @app.get("/api/meetings/{meeting_id}")
+    async def get_meeting(meeting_id: str) -> dict[str, Any]:
+        try:
+            detail = svc.get_meeting_detail(meeting_id)
+            out = detail.model_dump(mode="json")
+            prog = svc.get_progress(meeting_id)
+            out["progress"] = prog.model_dump(mode="json") if prog else None
+            return out
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/meetings/{meeting_id}")
+    async def update_meeting(meeting_id: str, req: UpdateMeetingRequest) -> dict[str, Any]:
+        try:
+            return svc.update_meeting(meeting_id, req).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/meetings/{meeting_id}")
+    async def delete_meeting(meeting_id: str) -> dict[str, bool]:
+        try:
+            deleted = svc.delete_meeting(meeting_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Meeting not found: {meeting_id}")
+        return {"deleted": True}
+
+    @app.get("/api/meetings/{meeting_id}/transcript")
+    async def get_transcript(
+        meeting_id: str,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        speaker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            segs = svc.get_transcript(
+                meeting_id, start_sec=start_sec, end_sec=end_sec, speaker=speaker
+            )
+            return [s.model_dump(mode="json") for s in segs]
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put("/api/meetings/{meeting_id}/notes")
+    async def save_notes(meeting_id: str, req: SaveNotesRequest) -> dict[str, Any]:
+        try:
+            return svc.save_notes(meeting_id, req).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/meetings/{meeting_id}/speakers/rename")
+    async def rename_speaker(meeting_id: str, req: RenameSpeakerRequest) -> dict[str, Any]:
+        try:
+            return svc.rename_speaker(meeting_id, req).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/meetings/{meeting_id}/process")
+    async def process_meeting(
+        meeting_id: str,
+        req: ProcessRequest | None = None,
+        sync: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            if sync:
+                detail = await svc.process_meeting(meeting_id, req)
+                return detail.model_dump(mode="json")
+            prog = svc.start_processing_job(meeting_id, req)
+            return prog.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/meetings/{meeting_id}/progress")
+    async def get_progress(meeting_id: str) -> dict[str, Any]:
+        prog = svc.get_progress(meeting_id)
+        return prog.model_dump(mode="json") if prog else {"meeting_id": meeting_id, "stage": "idle", "progress": 0.0}
+
+    @app.get("/api/meetings/{meeting_id}/export")
+    async def export_meeting(meeting_id: str, fmt: str = "md") -> PlainTextResponse:
+        try:
+            content = svc.export_meeting(meeting_id, fmt=fmt)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        media = "application/json" if fmt == "json" else "text/plain; charset=utf-8"
+        return PlainTextResponse(content, media_type=media)
+
+    @app.get("/api/meetings/{meeting_id}/audio/{track}")
+    async def stream_audio(meeting_id: str, track: str) -> FileResponse:
+        try:
+            path = svc.get_audio_path(meeting_id, track)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        media = "audio/ogg" if path.suffix == ".opus" else "audio/wav"
+        return FileResponse(path, media_type=media, filename=path.name)
+
+    @app.get("/api/search")
+    async def search(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return [r.model_dump(mode="json") for r in svc.search(q, limit=limit)]
+
+    # ------------------------------------------------------------------
+    # Live Server-Sent Events (SSE) for instant CLI <-> GUI <-> MCP sync
+    # ------------------------------------------------------------------
+    @app.get("/api/events")
+    async def events() -> StreamingResponse:
+        async def event_stream():
+            try:
+                async for event in svc.subscribe_events():
+                    yield f"event: {event['type']}\ndata: {json.dumps(event['data'])}\n\n"
+            except asyncio.CancelledError:
+                return
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # Mount Streamable HTTP MCP endpoint at /mcp
+    if mcp_http_app is not None:
+        app.mount("/mcp", mcp_http_app)
+
+    # Serve Web GUI static assets
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        idx = STATIC_DIR / "index.html"
+        if idx.exists():
+            return HTMLResponse(idx.read_text(encoding="utf-8"))
+        return HTMLResponse("<h1>MeetNote Daemon Running</h1><p>API available at /api/health</p>")
+
+    return app
+
+
+def run_daemon(host: str | None = None, port: int | None = None) -> None:
+    import uvicorn
+
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.ensure_exists()
+    bind_host = host or cfg.server.host
+    bind_port = port or cfg.server.port
+    app = create_app(MeetNoteService(cfg_mgr))
+    uvicorn.run(app, host=bind_host, port=bind_port, log_level="info")

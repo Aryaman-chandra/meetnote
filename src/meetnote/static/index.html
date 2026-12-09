@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeetNote — Local Meeting Recorder & Notes</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">MeetNote</span>
+        <span class="badge badge-muted">Local • Dual-Track • MCP</span>
+      </div>
+
+      <div class="record-bar">
+        <input id="newTitleInput" type="text" placeholder="Optional meeting title..." class="input-compact" />
+        <div id="recIndicator" class="rec-indicator hidden">
+          <span class="pulse-dot"></span>
+          <span id="recTimer">00:00</span>
+        </div>
+        <button id="recToggleBtn" class="btn btn-record">● Start Recording</button>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="mcpHelpBtn" class="btn btn-ghost">MCP & Hotkeys</button>
+        <button id="settingsBtn" class="btn btn-ghost">Settings</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <div class="search-box">
+          <input id="globalSearchInput" type="search" placeholder="Search transcripts & decisions..." />
+        </div>
+        <div id="searchResultsPanel" class="search-results hidden"></div>
+        <div class="sidebar-header">
+          <span>Meetings</span>
+          <button id="refreshBtn" class="btn-icon" title="Refresh">↻</button>
+        </div>
+        <div id="meetingsList" class="meetings-list"></div>
+      </aside>
+
+      <!-- Main Detail View -->
+      <main class="main-pane">
+        <div id="emptyState" class="empty-state">
+          <h2>Ready to capture your next meeting</h2>
+          <p>Press your Hyprland keybinding (<code>meetnote toggle</code>) or click <strong>Start Recording</strong> above. MeetNote captures both your microphone and system speaker output simultaneously so it works across Zoom, Google Meet, Teams, Discord, and browser calls.</p>
+          <div class="empty-cards">
+            <div class="card">
+              <h3>1. Dual-Track Capture</h3>
+              <p>Records <code>mic.wav</code> ("Me") and <code>system.wav</code> ("Remote") with zero cloud upload.</p>
+            </div>
+            <div class="card">
+              <h3>2. Exact Timestamped STT</h3>
+              <p>Runs local CPU-optimized <code>faster-whisper</code>, <code>whisper.cpp</code>, or any OpenAI-compatible API.</p>
+            </div>
+            <div class="card">
+              <h3>3. Connect Any LLM Agent (MCP)</h3>
+              <p>No LLM keys needed—hook Claude Code, Cursor, Antigravity, or Gemini CLI via <code>meetnote mcp</code> to analyze transcripts and save notes right back here.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="meetingView" class="meeting-view hidden">
+          <!-- Meeting Header -->
+          <div class="meeting-header">
+            <div class="meeting-title-wrap">
+              <input id="meetingTitleInput" class="meeting-title-input" type="text" />
+              <div id="meetingMeta" class="meeting-meta"></div>
+            </div>
+            <div class="meeting-header-actions">
+              <button id="exportMdBtn" class="btn btn-ghost">Export MD</button>
+              <button id="exportSrtBtn" class="btn btn-ghost">SRT</button>
+              <button id="deleteMeetingBtn" class="btn btn-danger-ghost">Delete</button>
+            </div>
+          </div>
+
+          <!-- Audio Player & Track Switcher -->
+          <div class="audio-bar">
+            <div class="track-tabs">
+              <button class="track-btn active" data-track="mixed">Mixed</button>
+              <button class="track-btn" data-track="mic">Mic (Me)</button>
+              <button class="track-btn" data-track="system">Speaker (Remote)</button>
+            </div>
+            <audio id="audioPlayer" controls preload="metadata"></audio>
+          </div>
+
+          <!-- Processing Controls -->
+          <div class="process-bar">
+            <div class="process-controls">
+              <label>STT
+                <select id="runSttSelect"></select>
+              </label>
+              <label>Diarize
+                <select id="runDiarSelect"></select>
+              </label>
+              <label>LLM
+                <select id="runLlmSelect"></select>
+              </label>
+              <button id="transcribeOnlyBtn" class="btn btn-secondary">Transcribe Only (MCP)</button>
+              <button id="processFullBtn" class="btn btn-primary">Process Meeting</button>
+            </div>
+            <div id="progressWrap" class="progress-wrap hidden">
+              <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+              <span id="progressText" class="progress-text"></span>
+            </div>
+          </div>
+
+          <!-- View Tabs -->
+          <div class="content-tabs">
+            <button class="tab-btn active" data-tab="notes">Detailed Notes & Decisions</button>
+            <button class="tab-btn" data-tab="transcript">Verbatim Transcript (<span id="segCountBadge">0</span>)</button>
+          </div>
+
+          <!-- Notes Panel -->
+          <section id="notesPanel" class="tab-panel active"></section>
+
+          <!-- Transcript Panel -->
+          <section id="transcriptPanel" class="tab-panel">
+            <div class="transcript-toolbar">
+              <input id="transcriptFilterInput" type="search" placeholder="Filter transcript text..." />
+              <select id="speakerFilterSelect">
+                <option value="">All speakers</option>
+              </select>
+              <span class="hint">Click any timestamp to jump audio • Click a speaker badge to rename</span>
+            </div>
+            <div id="transcriptList" class="transcript-list"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2>Settings & Pluggable Providers</h2>
+        <button class="btn-icon close-modal" data-close="settingsModal">✕</button>
+      </div>
+      <div id="settingsBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost close-modal" data-close="settingsModal">Cancel</button>
+        <button id="saveSettingsBtn" class="btn btn-primary">Save Configuration</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP & Hyprland Modal -->
+  <div id="mcpModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2>Connect Any LLM Agent (MCP) & Hyprland Hotkeys</h2>
+        <button class="btn-icon close-modal" data-close="mcpModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <h3>1. Connect Any MCP Agent (Zero LLM API Keys in MeetNote)</h3>
+        <p class="muted">Add MeetNote as a stdio MCP server in Claude Code, Cursor, Antigravity, Gemini CLI, or Claude Desktop. Your agent can read timestamped transcripts, run local transcription, search meetings, and save structured notes right back into this UI.</p>
+        <pre class="code-block" id="mcpConfigSnippet"></pre>
+
+        <h3>2. Streamable HTTP MCP Endpoint (when daemon is running)</h3>
+        <pre class="code-block" id="mcpHttpSnippet"></pre>
+
+        <h3>3. Hyprland Keybinding (<code>~/.config/hypr/hyprland.conf</code>)</h3>
+        <pre class="code-block">bind = SUPER SHIFT, R, exec, meetnote toggle
+bind = SUPER SHIFT, M, exec, meetnote ui</pre>
+
+        <h3>4. Waybar Recording Indicator</h3>
+        <pre class="code-block">"custom/meetnote": {
+  "exec": "meetnote status --waybar",
+  "return-type": "json",
+  "interval": 2,
+  "on-click": "meetnote toggle",
+  "on-click-right": "meetnote ui"
+}</pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

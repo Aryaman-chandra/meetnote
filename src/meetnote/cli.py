@@ -1,0 +1,490 @@
+"""
+Fast unified CLI for MeetNote.
+
+Keybindings (e.g. Hyprland `bind = SUPER SHIFT, R, exec, meetnote toggle`) talk to the exact
+same local daemon & MeetNoteService methods used by the Web GUI and MCP server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from typing import Any
+
+from meetnote.config import ConfigManager
+from meetnote.models import (
+    MeetingStatus,
+    ProcessRequest,
+    RenameSpeakerRequest,
+    format_timestamp,
+)
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: Any | None = None,
+    timeout: float = 5.0,
+) -> Any:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8")
+        ctype = resp.headers.get("content-type", "")
+        if "application/json" in ctype:
+            return json.loads(body)
+        return body
+
+
+def _daemon_is_up(base_url: str) -> bool:
+    try:
+        res = _http_json(f"{base_url}/api/health", timeout=0.4)
+        return isinstance(res, dict) and res.get("status") == "ok"
+    except Exception:
+        return False
+
+
+def _ensure_daemon_running(base_url: str, host: str, port: int) -> None:
+    if _daemon_is_up(base_url):
+        return
+    # Spawn detached background daemon so recording survives after the hotkey command exits
+    subprocess.Popen(
+        [sys.executable, "-m", "meetnote", "daemon", "--host", host, "--port", str(port)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if _daemon_is_up(base_url):
+            return
+        time.sleep(0.12)
+    raise RuntimeError(f"Timed out waiting for MeetNote daemon at {base_url}")
+
+
+def _print_error(exc: Exception) -> int:
+    if isinstance(exc, urllib.error.HTTPError):
+        body = exc.read().decode("utf-8", errors="ignore")
+        try:
+            detail = json.loads(body).get("detail", body)
+        except Exception:
+            detail = body
+        print(f"Error ({exc.code}): {detail}", file=sys.stderr)
+    else:
+        print(f"Error: {exc}", file=sys.stderr)
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="meetnote",
+        description="Local-first meeting recorder, timestamped transcriber & MCP-enabled note taker.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # Recording commands
+    p_start = sub.add_parser("start", help="Start recording mic + system speaker output")
+    p_start.add_argument("-t", "--title", help="Meeting title")
+    p_start.add_argument("--mic", help="Override microphone source name (or 'none')")
+    p_start.add_argument("--system", help="Override speaker monitor source name (or 'none')")
+    p_start.add_argument("--tag", action="append", default=[], help="Add tag(s)")
+
+    p_stop = sub.add_parser("stop", help="Stop active recording")
+    p_stop.add_argument("--process", action="store_true", help="Automatically process after stopping")
+    p_stop.add_argument("--transcribe-only", action="store_true", help="Skip LLM when auto-processing")
+
+    p_toggle = sub.add_parser("toggle", help="Toggle recording ON/OFF (ideal for Hyprland keybindings)")
+    p_toggle.add_argument("-t", "--title", help="Title if starting a new recording")
+    p_toggle.add_argument("--process", action="store_true", help="Auto-process when stopping")
+    p_toggle.add_argument("--transcribe-only", action="store_true", help="Skip LLM when auto-processing")
+
+    p_status = sub.add_parser("status", help="Show current recording status")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_status.add_argument("--waybar", action="store_true", help="Output Waybar-compatible JSON module")
+
+    # Meetings commands
+    p_list = sub.add_parser("list", help="List recorded meetings")
+    p_list.add_argument("-n", "--limit", type=int, default=20)
+    p_list.add_argument("--status", choices=[s.value for s in MeetingStatus])
+    p_list.add_argument("--json", action="store_true")
+
+    p_proc = sub.add_parser("process", help="Transcribe and/or extract notes for a meeting")
+    p_proc.add_argument("meeting_id", help="Meeting ID (or 'latest')")
+    p_proc.add_argument("--stt", help="STT provider override (faster-whisper, whisper-cpp, openai-compatible)")
+    p_proc.add_argument("--stt-model", help="STT model override")
+    p_proc.add_argument("--lang", help="Language code override (e.g. en)")
+    p_proc.add_argument("--diarize", help="Diarization provider (none, lightweight, pyannote)")
+    p_proc.add_argument("--llm", help="LLM provider override (none, ollama, openai-compatible, anthropic, mcp-tool)")
+    p_proc.add_argument("--llm-model", help="LLM model override")
+    p_proc.add_argument("--skip-stt", action="store_true", help="Reuse existing transcript and only run LLM extraction")
+    p_proc.add_argument("--transcribe-only", action="store_true", help="Only transcribe (skip LLM; ideal for MCP agents)")
+    p_proc.add_argument("--instructions", help="Extra instructions for note extraction")
+    p_proc.add_argument("--async", dest="run_async", action="store_true", help="Queue on daemon without waiting")
+
+    p_show = sub.add_parser("show", help="Display notes and/or timestamped transcript")
+    p_show.add_argument("meeting_id", help="Meeting ID (or 'latest')")
+    p_show.add_argument("--transcript", action="store_true", help="Show transcript only")
+    p_show.add_argument("--notes", action="store_true", help="Show notes only")
+    p_show.add_argument("--format", choices=["md", "json", "srt"], default="md")
+
+    p_rename = sub.add_parser("rename-speaker", help="Rename speaker label across a meeting")
+    p_rename.add_argument("meeting_id")
+    p_rename.add_argument("old_label")
+    p_rename.add_argument("new_label")
+
+    p_search = sub.add_parser("search", help="Full-text search across transcripts and notes")
+    p_search.add_argument("query")
+    p_search.add_argument("-n", "--limit", type=int, default=20)
+    p_search.add_argument("--json", action="store_true")
+
+    p_del = sub.add_parser("delete", help="Delete a meeting and its audio/notes")
+    p_del.add_argument("meeting_id")
+
+    # System / Daemon / GUI / MCP commands
+    sub.add_parser("devices", help="List PipeWire/PulseAudio microphones and speaker monitors")
+    sub.add_parser("providers", help="List configured STT, Diarization, and LLM providers")
+
+    p_cfg = sub.add_parser("config", help="Show config file path and current settings")
+    p_cfg.add_argument("--init", action="store_true", help="Create default config.toml if missing")
+
+    p_daemon = sub.add_parser("daemon", help="Run the unified local HTTP + Web GUI + MCP daemon")
+    p_daemon.add_argument("--host", help="Bind host (default 127.0.0.1)")
+    p_daemon.add_argument("--port", type=int, help="Bind port (default 8765)")
+
+    p_ui = sub.add_parser("ui", help="Ensure daemon is running and open the Web GUI")
+    p_ui.add_argument("--no-browser", action="store_true", help="Print URL without opening browser")
+
+    sub.add_parser("mcp", help="Run MeetNote as a stdio MCP Server for ANY LLM agent")
+
+    return parser
+
+
+def _resolve_meeting_id(meeting_id: str, base_url: str, use_daemon: bool) -> str:
+    if meeting_id != "latest":
+        return meeting_id
+    if use_daemon:
+        items = _http_json(f"{base_url}/api/meetings?limit=1")
+        if not items:
+            raise RuntimeError("No meetings found")
+        return str(items[0]["id"])
+    from meetnote.service import MeetNoteService
+
+    svc = MeetNoteService(ConfigManager())
+    items = svc.list_meetings(limit=1)
+    if not items:
+        raise RuntimeError("No meetings found")
+    return items[0].id
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.load()
+    base_url = cfg.server_url
+
+    try:
+        if args.command == "daemon":
+            from meetnote.server import run_daemon
+
+            run_daemon(host=args.host, port=args.port)
+            return 0
+
+        if args.command == "mcp":
+            from meetnote.mcp_server import run_mcp_stdio
+
+            run_mcp_stdio()
+            return 0
+
+        if args.command == "ui":
+            _ensure_daemon_running(base_url, cfg.server.host, cfg.server.port)
+            print(f"MeetNote Web GUI: {base_url}")
+            if not args.no_browser:
+                webbrowser.open(base_url)
+            return 0
+
+        if args.command == "start":
+            _ensure_daemon_running(base_url, cfg.server.host, cfg.server.port)
+            res = _http_json(
+                f"{base_url}/api/recording/start",
+                method="POST",
+                payload={
+                    "title": args.title,
+                    "mic_device": args.mic,
+                    "system_device": args.system,
+                    "tags": args.tag,
+                },
+            )
+            print(f"Recording started: {res['title']} (id={res['meeting_id']})")
+            return 0
+
+        if args.command == "stop":
+            if not _daemon_is_up(base_url):
+                print("Not recording (daemon is not running).", file=sys.stderr)
+                return 1
+            res = _http_json(
+                f"{base_url}/api/recording/stop",
+                method="POST",
+                payload={
+                    "auto_process": True if args.process else None,
+                    "skip_llm": args.transcribe_only,
+                },
+                timeout=30.0,
+            )
+            dur = format_timestamp(float(res.get("duration_seconds", 0)))
+            print(f"Recording saved: {res['title']} (id={res['id']}, duration={dur})")
+            return 0
+
+        if args.command == "toggle":
+            _ensure_daemon_running(base_url, cfg.server.host, cfg.server.port)
+            params: dict[str, str] = {}
+            if args.title:
+                params["title"] = args.title
+            if args.process:
+                params["auto_process"] = "true"
+            if args.transcribe_only:
+                params["skip_llm"] = "true"
+            qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+            res = _http_json(f"{base_url}/api/recording/toggle{qs}", method="POST", timeout=30.0)
+            if res["action"] == "started":
+                rec = res["recording"]
+                print(f"Recording started: {rec['title']} (id={rec['meeting_id']})")
+            else:
+                m = res["meeting"]
+                dur = format_timestamp(float(m.get("duration_seconds", 0)))
+                print(f"Recording saved: {m['title']} (id={m['id']}, duration={dur})")
+            return 0
+
+        if args.command == "status":
+            if _daemon_is_up(base_url):
+                st = _http_json(f"{base_url}/api/recording/status")
+            else:
+                st = {"is_recording": False, "elapsed_seconds": 0.0}
+
+            if args.waybar:
+                if st.get("is_recording"):
+                    elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
+                    out = {
+                        "text": f"● REC {elapsed}",
+                        "tooltip": f"MeetNote recording: {st.get('title', '')}",
+                        "class": "recording",
+                    }
+                else:
+                    out = {"text": "", "tooltip": "MeetNote idle", "class": "idle"}
+                print(json.dumps(out))
+                return 0
+
+            if args.json:
+                print(json.dumps(st, indent=2))
+                return 0
+
+            if st.get("is_recording"):
+                elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
+                print(f"RECORDING [{elapsed}] {st.get('title')} (id={st.get('meeting_id')})")
+            else:
+                print("Idle (not recording)")
+            return 0
+
+        if args.command == "config":
+            if args.init:
+                cfg = cfg_mgr.ensure_exists()
+                print(f"Config initialized at: {cfg_mgr.path}")
+            else:
+                print(f"Config path: {cfg_mgr.path}")
+            print(cfg.model_dump_json(indent=2))
+            return 0
+
+        # Commands that work identically via daemon (if running) OR direct MeetNoteService
+        daemon_up = _daemon_is_up(base_url)
+
+        if args.command == "devices":
+            if daemon_up:
+                devices = _http_json(f"{base_url}/api/devices")
+            else:
+                from meetnote.audio import list_audio_devices
+
+                devices = [d.model_dump(mode="json") for d in list_audio_devices()]
+            if not devices:
+                print("No PipeWire/PulseAudio devices detected.")
+                return 0
+            for d in devices:
+                mark = " (DEFAULT)" if d["is_default"] else ""
+                print(f"[{d['kind']:7s}] {d['name']}{mark}")
+                print(f"          {d['description']} ({d['state']})")
+            return 0
+
+        if args.command == "providers":
+            if daemon_up:
+                provs = _http_json(f"{base_url}/api/providers")
+            else:
+                from meetnote.service import MeetNoteService
+
+                provs = [p.model_dump(mode="json") for p in MeetNoteService(cfg_mgr).list_providers()]
+            for kind in ("stt", "diarization", "llm"):
+                print(f"\n=== {kind.upper()} Providers ===")
+                for p in [x for x in provs if x["kind"] == kind]:
+                    flag = "OK" if p["available"] else "UNAVAILABLE"
+                    extra = f" — {p['reason']}" if p.get("reason") else ""
+                    print(f"  {p['name']:18s} [{flag:11s}] {p['description']}{extra}")
+            return 0
+
+        if args.command == "list":
+            if daemon_up:
+                params = {"limit": str(args.limit)}
+                if args.status:
+                    params["status"] = args.status
+                items = _http_json(f"{base_url}/api/meetings?{urllib.parse.urlencode(params)}")
+            else:
+                from meetnote.service import MeetNoteService
+
+                st_filter = MeetingStatus(args.status) if args.status else None
+                items = [
+                    m.model_dump(mode="json")
+                    for m in MeetNoteService(cfg_mgr).list_meetings(limit=args.limit, status=st_filter)
+                ]
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("No meetings recorded yet. Start one with `meetnote start` or `meetnote toggle`.")
+                return 0
+            for m in items:
+                dur = format_timestamp(float(m.get("duration_seconds", 0)))
+                print(
+                    f"{m['id']}  [{m['status']:11s}]  {dur:>8s}  "
+                    f"segs={m['segment_count']:<4d} decs={m['decision_count']:<2d}  {m['title']}"
+                )
+            return 0
+
+        if args.command == "process":
+            mid = _resolve_meeting_id(args.meeting_id, base_url, daemon_up)
+            req = ProcessRequest(
+                stt_provider=args.stt,
+                stt_model=args.stt_model,
+                language=args.lang,
+                diarization_provider=args.diarize,
+                llm_provider=args.llm,
+                llm_model=args.llm_model,
+                skip_stt=args.skip_stt,
+                skip_llm=args.transcribe_only,
+                extra_instructions=args.instructions,
+            )
+            if daemon_up:
+                sync_str = "false" if args.run_async else "true"
+                res = _http_json(
+                    f"{base_url}/api/meetings/{mid}/process?sync={sync_str}",
+                    method="POST",
+                    payload=req.model_dump(mode="json"),
+                    timeout=3600.0,
+                )
+                if args.run_async:
+                    print(f"Queued processing for {mid}: {res.get('message')}")
+                else:
+                    m = res["meeting"]
+                    print(
+                        f"Processed {mid}: status={m['status']}, "
+                        f"segments={m['segment_count']}, decisions={m['decision_count']}, "
+                        f"actions={m['action_item_count']}"
+                    )
+            else:
+                from meetnote.service import MeetNoteService
+
+                svc = MeetNoteService(cfg_mgr)
+                detail = asyncio.run(svc.process_meeting(mid, req))
+                m = detail.meeting
+                print(
+                    f"Processed {mid}: status={m.status.value}, "
+                    f"segments={m.segment_count}, decisions={m.decision_count}, "
+                    f"actions={m.action_item_count}"
+                )
+            return 0
+
+        if args.command == "show":
+            mid = _resolve_meeting_id(args.meeting_id, base_url, daemon_up)
+            fmt = args.format
+            if args.transcript and fmt == "md":
+                fmt = "transcript_md"
+            elif args.notes and fmt == "md":
+                fmt = "notes_md"
+            if daemon_up:
+                out = _http_json(
+                    f"{base_url}/api/meetings/{mid}/export?{urllib.parse.urlencode({'fmt': fmt})}"
+                )
+                print(out if isinstance(out, str) else json.dumps(out, indent=2))
+            else:
+                from meetnote.service import MeetNoteService
+
+                print(MeetNoteService(cfg_mgr).export_meeting(mid, fmt=fmt))
+            return 0
+
+        if args.command == "rename-speaker":
+            mid = _resolve_meeting_id(args.meeting_id, base_url, daemon_up)
+            req = RenameSpeakerRequest(old_label=args.old_label, new_label=args.new_label)
+            if daemon_up:
+                _http_json(
+                    f"{base_url}/api/meetings/{mid}/speakers/rename",
+                    method="POST",
+                    payload=req.model_dump(mode="json"),
+                )
+            else:
+                from meetnote.service import MeetNoteService
+
+                MeetNoteService(cfg_mgr).rename_speaker(mid, req)
+            print(f"Renamed '{args.old_label}' -> '{args.new_label}' in meeting {mid}")
+            return 0
+
+        if args.command == "search":
+            if daemon_up:
+                qs = urllib.parse.urlencode({"q": args.query, "limit": str(args.limit)})
+                results = _http_json(f"{base_url}/api/search?{qs}")
+            else:
+                from meetnote.service import MeetNoteService
+
+                results = [
+                    r.model_dump(mode="json")
+                    for r in MeetNoteService(cfg_mgr).search(args.query, limit=args.limit)
+                ]
+            if args.json:
+                print(json.dumps(results, indent=2))
+                return 0
+            if not results:
+                print("No matches found.")
+                return 0
+            for r in results:
+                ts = f" [{r['timestamp']}]" if r.get("timestamp") else ""
+                spk = f" {r['speaker']}:" if r.get("speaker") else ""
+                print(f"{r['meeting_id']} ({r['meeting_title']}){ts}{spk} {r['snippet']}")
+            return 0
+
+        if args.command == "delete":
+            if daemon_up:
+                _http_json(f"{base_url}/api/meetings/{args.meeting_id}", method="DELETE")
+            else:
+                from meetnote.service import MeetNoteService
+
+                if not MeetNoteService(cfg_mgr).delete_meeting(args.meeting_id):
+                    print(f"Meeting not found: {args.meeting_id}", file=sys.stderr)
+                    return 1
+            print(f"Deleted meeting {args.meeting_id}")
+            return 0
+
+    except Exception as exc:
+        return _print_error(exc)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

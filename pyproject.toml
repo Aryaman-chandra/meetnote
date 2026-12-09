@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meetnote"
+version = "0.1.0"
+description = "Local-first meeting recorder, timestamped transcriber, and structured note taker with unified CLI, Web GUI, and MCP server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.9.0",
+    "mcp>=2.0.0",
+    "tomli-w>=1.0.0",
+]
+
+[project.optional-dependencies]
+local-stt = [
+    "faster-whisper>=1.1.0",
+    "numpy>=1.26.0",
+]
+diarize-light = [
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+]
+diarize-pyannote = [
+    "pyannote.audio>=3.3.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+meetnote = "meetnote.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meetnote"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
