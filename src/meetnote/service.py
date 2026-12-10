@@ -131,6 +131,10 @@ class MeetNoteService:
             self.detector.confirm_prompt()
         elif act in ("dismiss", "no", "cancel"):
             self.detector.dismiss_prompt()
+        elif act in ("confirm_stop", "stop", "stop_recording"):
+            self.detector.confirm_stop_prompt()
+        elif act in ("keep", "keep_recording"):
+            self.detector.keep_recording_prompt()
         else:
             raise ValueError(f"Unknown detector prompt action: {action}")
         return self.detector.status()

@@ -20,7 +20,12 @@ from meetnote.detector.detectors import (
     NetworkCIDRDetector,
     ZoomProcessDetector,
 )
-from meetnote.detector.prompt import ActivePromptHandle, show_meeting_confirmation_popup
+from meetnote.detector.prompt import (
+    ActivePromptHandle,
+    show_meeting_confirmation_popup,
+    show_meeting_end_popup,
+)
+from meetnote.platform import get_platform_backend
 from meetnote.detector.rules import BUILTIN_NETWORK_RULES, NetworkRule, PortRange
 from meetnote.detector.state_machine import MeetingStateMachine
 from meetnote.models import utc_now
@@ -86,6 +91,7 @@ class MeetingDetectorManager:
         on_stop_recording: Callable[[], None],
         on_event: Callable[[str, Any], None] | None = None,
         prompt_launcher: Callable[..., ActivePromptHandle] | None = None,
+        end_prompt_launcher: Callable[..., ActivePromptHandle] | None = None,
     ) -> None:
         self.config = config
         self.detectors = detectors if detectors is not None else build_default_detectors(config)
@@ -95,6 +101,7 @@ class MeetingDetectorManager:
         self._on_stop_recording = on_stop_recording
         self._on_event = on_event or (lambda _t, _d: None)
         self._prompt_launcher = prompt_launcher or show_meeting_confirmation_popup
+        self._end_prompt_launcher = end_prompt_launcher or show_meeting_end_popup
 
         self._lock = threading.RLock()
         self._sm = MeetingStateMachine(
@@ -103,6 +110,8 @@ class MeetingDetectorManager:
         )
         self._last_checked_at: datetime | None = None
         self._prompt_pending: bool = False
+        self._stop_prompt_pending: bool = False
+        self._last_provider: str | None = None
         self._prompt_dismissed_for_session: bool = False
         self._manual_override_active: bool = False
         self._recording_source: str | None = None  # "manual" | "detector_confirmed" | "detector_auto"
@@ -129,6 +138,8 @@ class MeetingDetectorManager:
                 signals=list(self._sm.signals),
                 since=self._sm.since,
                 prompt_pending=self._prompt_pending,
+                stop_prompt_pending=self._stop_prompt_pending,
+                last_provider=self._last_provider,
                 prompt_dismissed_for_session=self._prompt_dismissed_for_session,
                 manual_override_active=self._manual_override_active,
                 recording_active=rec_active,
@@ -138,6 +149,7 @@ class MeetingDetectorManager:
 
     def _cancel_prompt_locked(self) -> None:
         self._prompt_pending = False
+        self._stop_prompt_pending = False
         if self._active_prompt is not None:
             self._active_prompt.cancel()
             self._active_prompt = None
@@ -200,6 +212,30 @@ class MeetingDetectorManager:
             self._prompt_dismissed_for_session = True
         self._emit_status()
 
+    def confirm_stop_prompt(self) -> bool:
+        """User confirmed 'Meeting ended — stop recording?' -> stop and save recording."""
+        with self._lock:
+            self._cancel_prompt_locked()
+            if not self._get_recording_active():
+                return False
+            self._recording_source = None
+
+        try:
+            self._on_stop_recording()
+        except Exception as exc:
+            logger.error("Failed to stop recording after meeting-end confirmation: %s", exc)
+            self._emit_status()
+            return False
+
+        self._emit_status()
+        return True
+
+    def keep_recording_prompt(self) -> None:
+        """User chose 'Keep Recording' when meeting ended."""
+        with self._lock:
+            self._cancel_prompt_locked()
+        self._emit_status()
+
     # ------------------------------------------------------------------
     # Single poll step (also directly callable in unit tests & `meetnote detect`)
     # ------------------------------------------------------------------
@@ -216,6 +252,8 @@ class MeetingDetectorManager:
         should_prompt = False
         should_auto_start = False
         should_auto_stop = False
+        should_stop_prompt = False
+        should_end_notify = False
         provider_for_action: str | None = None
 
         with self._lock:
@@ -225,6 +263,8 @@ class MeetingDetectorManager:
 
             if transition.changed and transition.new_state == PresenceState.IN_MEETING:
                 provider_for_action = transition.provider or "Meeting"
+                self._last_provider = provider_for_action
+                self._stop_prompt_pending = False
                 if not rec_active and not self._manual_override_active and not self._prompt_dismissed_for_session:
                     if self.config.mode == "prompt":
                         self._prompt_pending = True
@@ -235,6 +275,9 @@ class MeetingDetectorManager:
 
             elif transition.changed and transition.new_state == PresenceState.IDLE:
                 self._cancel_prompt_locked()
+                ended_provider = transition.provider or self._last_provider or "Meeting"
+                provider_for_action = ended_provider
+                self._last_provider = ended_provider
                 was_detector_started = self._recording_source in (
                     "detector_confirmed",
                     "detector_auto",
@@ -243,9 +286,24 @@ class MeetingDetectorManager:
                 self._prompt_dismissed_for_session = False
                 self._manual_override_active = False
 
-                if rec_active and was_detector_started and self.config.auto_stop_on_meeting_end:
-                    should_auto_stop = True
-                    self._recording_source = None
+                if rec_active:
+                    end_policy = (self.config.on_meeting_end or "auto_stop").lower()
+                    if not self.config.auto_stop_on_meeting_end and end_policy == "auto_stop":
+                        end_policy = "prompt"
+
+                    if end_policy == "auto_stop":
+                        if was_detector_started:
+                            should_auto_stop = True
+                            self._recording_source = None
+                        else:
+                            # Manual keybinding recording: NEVER force-stop; ask user instead!
+                            self._stop_prompt_pending = True
+                            should_stop_prompt = True
+                    elif end_policy == "prompt":
+                        self._stop_prompt_pending = True
+                        should_stop_prompt = True
+                    elif end_policy == "notify":
+                        should_end_notify = True
 
         if should_prompt and provider_for_action:
             handle = self._prompt_launcher(
@@ -273,8 +331,43 @@ class MeetingDetectorManager:
         elif should_auto_stop:
             try:
                 self._on_stop_recording()
+                self._on_event(
+                    "meeting_ended",
+                    {"provider": provider_for_action, "action": "auto_stopped"},
+                )
             except Exception as exc:
                 logger.error("Auto-stop on meeting end failed: %s", exc)
+        elif should_stop_prompt and provider_for_action:
+            handle = self._end_prompt_launcher(
+                provider_for_action,
+                on_stop=self.confirm_stop_prompt,
+                on_keep=self.keep_recording_prompt,
+                timeout_sec=self.config.prompt_timeout_seconds,
+            )
+            with self._lock:
+                self._active_prompt = handle
+            self._on_event(
+                "meeting_end_prompt",
+                {
+                    "provider": provider_for_action,
+                    "message": f"{provider_for_action} ended, but MeetNote is still recording. Stop and save?",
+                },
+            )
+        elif should_end_notify and provider_for_action:
+            get_platform_backend().send_notification(
+                "Meeting Ended",
+                f"{provider_for_action} ended — still recording. Press your hotkey to stop.",
+                enabled=True,
+            )
+            self._on_event(
+                "meeting_ended",
+                {"provider": provider_for_action, "action": "notified"},
+            )
+        elif transition.changed and transition.new_state == PresenceState.IDLE:
+            self._on_event(
+                "meeting_ended",
+                {"provider": provider_for_action, "action": "idle"},
+            )
 
         if transition.changed:
             self._emit_status()

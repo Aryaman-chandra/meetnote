@@ -110,7 +110,8 @@ class DetectorConfig(BaseModel):
     enter_debounce_seconds: float = 5.0
     exit_debounce_seconds: float = 10.0
     prompt_timeout_seconds: int = 25
-    auto_stop_on_meeting_end: bool = True  # Applies ONLY to detector-started recordings (never manual)
+    on_meeting_end: str = "auto_stop"      # auto_stop | prompt | notify | ignore (manual recordings always prompt instead of force-stop)
+    auto_stop_on_meeting_end: bool = True  # Legacy alias; honored alongside on_meeting_end
     enable_media_fallback: bool = True     # Tier 3 full-duplex fallback for unlisted meeting platforms
     custom_rules: list[CustomDetectorRuleConfig] = Field(default_factory=list)
 

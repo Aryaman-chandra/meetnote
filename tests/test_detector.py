@@ -252,17 +252,98 @@ def test_keybinding_priority_and_confirmation_popup_lifecycle() -> None:
     assert st_idle.state == PresenceState.IDLE
     assert st_idle.manual_override_active is False
 
-    # 5. Next meeting: user starts recording MANUALLY via keybinding -> detector NEVER prompts or auto-stops!
+    # 5. Next meeting: user starts recording MANUALLY via keybinding -> detector NEVER prompts on start,
+    #    and when meeting ends, it NEVER force-stops — it prompts "Meeting ended — stop recording?" instead!
+    end_prompts_shown: list[str] = []
+    mgr._end_prompt_launcher = lambda provider, *, on_stop, on_keep, timeout_sec=25: (
+        end_prompts_shown.append(provider),
+        ActivePromptHandle(),
+    )[1]
+
     recording["active"] = True
     mgr.notify_manual_start()
     det.active = True
     mgr.poll_once(now=40.0)
     mgr.poll_once(now=45.0)
-    assert len(prompts_shown) == 1  # No popup because user is already recording manually
+    assert len(prompts_shown) == 1  # No start popup because user is already recording manually
     det.active = False
     mgr.poll_once(now=50.0)
-    mgr.poll_once(now=60.0)
-    assert recording["active"] is True  # Manual recording is NEVER auto-stopped!
+    st_end = mgr.poll_once(now=60.0)
+    assert recording["active"] is True  # Manual recording is NEVER force-stopped!
+    assert st_end.stop_prompt_pending is True
+    assert end_prompts_shown == ["Google Meet"]
+
+    # Confirming the end popup stops & saves the recording cleanly
+    assert mgr.confirm_stop_prompt() is True
+    assert recording["active"] is False
+    assert recording["stops"] == 1
+    assert mgr.status().stop_prompt_pending is False
+
+
+def test_meeting_end_auto_stop_and_prompt_modes() -> None:
+    # A. Detector-confirmed recording + on_meeting_end="auto_stop" -> stops automatically on IN_MEETING -> IDLE
+    det = _ToggleableDetector()
+    rec = {"active": False, "stops": 0}
+    mgr_auto = MeetingDetectorManager(
+        DetectorConfig(
+            enabled=True,
+            mode="prompt",
+            on_meeting_end="auto_stop",
+            enter_debounce_seconds=5.0,
+            exit_debounce_seconds=10.0,
+        ),
+        detectors=[det],
+        get_recording_active=lambda: rec["active"],
+        on_start_recording=lambda _t: rec.update({"active": True}),
+        on_stop_recording=lambda: rec.update({"active": False, "stops": rec["stops"] + 1}),
+        prompt_launcher=lambda *_a, **_kw: ActivePromptHandle(),
+        end_prompt_launcher=lambda *_a, **_kw: ActivePromptHandle(),
+    )
+    det.active = True
+    mgr_auto.poll_once(now=0.0)
+    mgr_auto.poll_once(now=5.0)
+    mgr_auto.confirm_prompt()
+    assert rec["active"] is True
+
+    det.active = False
+    mgr_auto.poll_once(now=10.0)
+    st = mgr_auto.poll_once(now=20.0)
+    assert st.state == PresenceState.IDLE
+    assert rec["active"] is False
+    assert rec["stops"] == 1
+
+    # B. Detector-confirmed recording + on_meeting_end="prompt" -> asks user instead of auto-stopping
+    rec2 = {"active": False, "stops": 0}
+    end_prompts: list[str] = []
+    mgr_prompt = MeetingDetectorManager(
+        DetectorConfig(
+            enabled=True,
+            mode="prompt",
+            on_meeting_end="prompt",
+            enter_debounce_seconds=5.0,
+            exit_debounce_seconds=10.0,
+        ),
+        detectors=[det],
+        get_recording_active=lambda: rec2["active"],
+        on_start_recording=lambda _t: rec2.update({"active": True}),
+        on_stop_recording=lambda: rec2.update({"active": False, "stops": rec2["stops"] + 1}),
+        prompt_launcher=lambda *_a, **_kw: ActivePromptHandle(),
+        end_prompt_launcher=lambda p, **_kw: (end_prompts.append(p), ActivePromptHandle())[1],
+    )
+    det.active = True
+    mgr_prompt.poll_once(now=0.0)
+    mgr_prompt.poll_once(now=5.0)
+    mgr_prompt.confirm_prompt()
+    det.active = False
+    mgr_prompt.poll_once(now=10.0)
+    st2 = mgr_prompt.poll_once(now=20.0)
+    assert st2.state == PresenceState.IDLE
+    assert st2.stop_prompt_pending is True
+    assert rec2["active"] is True  # Waits for user confirmation
+    assert end_prompts == ["Google Meet"]
+    mgr_prompt.keep_recording_prompt()
+    assert mgr_prompt.status().stop_prompt_pending is False
+    assert rec2["active"] is True
 
 
 @pytest.mark.asyncio

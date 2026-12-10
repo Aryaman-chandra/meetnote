@@ -72,6 +72,7 @@ function renderDetectorStatus(det) {
   state.detector = det || { state: "IDLE" };
   const badge = $("meetingDetectedBadge");
   const banner = $("meetingPromptBanner");
+  const endBanner = $("meetingEndBanner");
 
   if (det && det.state === "IN_MEETING") {
     const prov = det.provider || "Meeting";
@@ -90,6 +91,14 @@ function renderDetectorStatus(det) {
   } else {
     banner.classList.add("hidden");
   }
+
+  if (det && det.stop_prompt_pending && state.recording.is_recording) {
+    const prov = det.last_provider || "Meeting";
+    $("endBannerBody").textContent = `${prov} has ended, but MeetNote is still recording.`;
+    endBanner.classList.remove("hidden");
+  } else {
+    endBanner.classList.add("hidden");
+  }
 }
 
 async function respondToMeetingPrompt(action) {
@@ -101,6 +110,8 @@ async function respondToMeetingPrompt(action) {
     renderDetectorStatus(det);
     if (action === "confirm") {
       toast("Recording started — press your keybinding anytime to stop");
+    } else if (action === "confirm_stop") {
+      toast("Recording stopped and saved");
     }
   } catch (err) {
     toast(err.message, true);
@@ -555,7 +566,7 @@ function openSettingsModal() {
     <h3>Automatic Meeting Detector (100% Local, Keybindings Always Win)</h3>
     <div class="form-grid">
       <div class="form-field">
-        <label>Detection Action</label>
+        <label>When Meeting Starts (IDLE → IN_MEETING)</label>
         <select id="cfgDetMode">
           <option value="prompt" ${cfg.detector?.mode === "prompt" ? "selected" : ""}>Popup confirmation ("Are you in a meeting?")</option>
           <option value="passive" ${cfg.detector?.mode === "passive" ? "selected" : ""}>Passive status badge only (no popup)</option>
@@ -563,11 +574,19 @@ function openSettingsModal() {
           <option value="off" ${cfg.detector?.mode === "off" ? "selected" : ""}>Off</option>
         </select>
       </div>
+      <div class="form-field">
+        <label>When Meeting Ends (IN_MEETING → IDLE)</label>
+        <select id="cfgDetEndMode">
+          <option value="auto_stop" ${(cfg.detector?.on_meeting_end ?? "auto_stop") === "auto_stop" ? "selected" : ""}>Auto-stop detector recordings (prompt for manual)</option>
+          <option value="prompt" ${cfg.detector?.on_meeting_end === "prompt" ? "selected" : ""}>Always prompt ("Meeting ended — stop recording?")</option>
+          <option value="notify" ${cfg.detector?.on_meeting_end === "notify" ? "selected" : ""}>Reminder notification only</option>
+          <option value="ignore" ${cfg.detector?.on_meeting_end === "ignore" ? "selected" : ""}>Do nothing</option>
+        </select>
+      </div>
       <div class="form-field"><label>Poll Interval (seconds)</label><input id="cfgDetPoll" type="number" step="0.5" min="1" value="${esc(cfg.detector?.poll_interval_seconds ?? 2.5)}" /></div>
     </div>
     <label class="form-check"><input type="checkbox" id="cfgDetEnabled" ${cfg.detector?.enabled !== false ? "checked" : ""} /> Enable deterministic meeting detector (Google Meet, Teams, Zoom, Slack, Discord)</label>
     <label class="form-check"><input type="checkbox" id="cfgDetFallback" ${cfg.detector?.enable_media_fallback !== false ? "checked" : ""} /> Enable full-duplex fallback for unlisted meeting platforms</label>
-    <label class="form-check"><input type="checkbox" id="cfgDetAutoStop" ${cfg.detector?.auto_stop_on_meeting_end !== false ? "checked" : ""} /> Auto-stop detector-started recordings when meeting ends (never stops manual recordings)</label>
   `;
   $("settingsModal").classList.remove("hidden");
 }
@@ -599,9 +618,10 @@ async function saveSettings() {
   cfg.detector = cfg.detector || {};
   cfg.detector.enabled = $("cfgDetEnabled").checked;
   cfg.detector.mode = $("cfgDetMode").value;
+  cfg.detector.on_meeting_end = $("cfgDetEndMode").value;
+  cfg.detector.auto_stop_on_meeting_end = cfg.detector.on_meeting_end === "auto_stop";
   cfg.detector.poll_interval_seconds = parseFloat($("cfgDetPoll").value) || 2.5;
   cfg.detector.enable_media_fallback = $("cfgDetFallback").checked;
-  cfg.detector.auto_stop_on_meeting_end = $("cfgDetAutoStop").checked;
 
   try {
     await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
@@ -687,6 +707,16 @@ function connectEvents() {
     const data = JSON.parse(e.data);
     renderDetectorStatus({ ...state.detector, state: "IN_MEETING", provider: data.provider, prompt_pending: true });
   });
+  es.addEventListener("meeting_end_prompt", (e) => {
+    const data = JSON.parse(e.data);
+    renderDetectorStatus({ ...state.detector, state: "IDLE", last_provider: data.provider, stop_prompt_pending: true });
+  });
+  es.addEventListener("meeting_ended", (e) => {
+    const data = JSON.parse(e.data);
+    if (data.action === "auto_stopped") {
+      toast(`${data.provider} ended — recording saved automatically`);
+    }
+  });
   es.addEventListener("meeting_updated", async (e) => {
     const m = JSON.parse(e.data);
     await loadMeetings();
@@ -729,6 +759,8 @@ function initEvents() {
   $("recToggleBtn").addEventListener("click", toggleRecording);
   $("promptConfirmBtn").addEventListener("click", () => respondToMeetingPrompt("confirm"));
   $("promptDismissBtn").addEventListener("click", () => respondToMeetingPrompt("dismiss"));
+  $("endStopBtn").addEventListener("click", () => respondToMeetingPrompt("confirm_stop"));
+  $("endKeepBtn").addEventListener("click", () => respondToMeetingPrompt("keep"));
   $("refreshBtn").addEventListener("click", loadMeetings);
   $("settingsBtn").addEventListener("click", openSettingsModal);
   $("saveSettingsBtn").addEventListener("click", saveSettings);

@@ -50,6 +50,8 @@ class DetectorStatus(BaseModel):
     signals: list[MeetingSignal] = Field(default_factory=list)
     since: datetime | None = None
     prompt_pending: bool = False
+    stop_prompt_pending: bool = False
+    last_provider: str | None = None
     prompt_dismissed_for_session: bool = False
     manual_override_active: bool = False
     recording_active: bool = False
