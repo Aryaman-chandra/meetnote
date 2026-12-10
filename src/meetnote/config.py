@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -91,11 +92,16 @@ class ProcessingConfig(BaseModel):
     auto_transcribe_only: bool = True  # When auto-processing, stop after transcript if llm.provider == "none"
 
 
+def _default_hotkey_prefix() -> str:
+    # Windows intercepts Left Alt+Shift to switch keyboard layouts (e.g. EN-US <-> EN-IN)
+    return "<ctrl>+<alt>" if sys.platform.startswith("win") else "<alt>+<shift>"
+
+
 class HotkeyConfig(BaseModel):
-    toggle_recording: str = "<alt>+<shift>+r"
-    open_ui: str = "<alt>+<shift>+m"
-    bookmark: str = "<alt>+<shift>+b"
-    toggle_pause: str = "<alt>+<shift>+p"
+    toggle_recording: str = Field(default_factory=lambda: f"{_default_hotkey_prefix()}+r")
+    open_ui: str = Field(default_factory=lambda: f"{_default_hotkey_prefix()}+m")
+    bookmark: str = Field(default_factory=lambda: f"{_default_hotkey_prefix()}+b")
+    toggle_pause: str = Field(default_factory=lambda: f"{_default_hotkey_prefix()}+p")
 
 
 class CustomDetectorRuleConfig(BaseModel):

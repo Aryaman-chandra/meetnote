@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
-# MeetNote one-line installer for macOS and Linux
+# MeetNote one-line installer for macOS and Linux (zero git required!)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Aryaman-chandra/meetnote/main/scripts/install.sh | sh
-#   curl -fsSL ... | sh -s -- v0.2.0-beta.1
+#   curl -fsSL ... | sh -s -- v0.2.0-beta.2
 set -eu
 
-REPO="${MEETNOTE_REPO:-https://github.com/Aryaman-chandra/meetnote.git}"
+REPO_SLUG="${MEETNOTE_REPO_SLUG:-Aryaman-chandra/meetnote}"
 REF="${1:-${MEETNOTE_REF:-main}}"
+WHEEL_URL="${MEETNOTE_WHEEL_URL:-}"
 OS="$(uname -s)"
 
 echo "==> Installing MeetNote (${REF}) on ${OS}..."
@@ -23,8 +24,17 @@ else
     EXTRAS="local-stt,diarize-light"
 fi
 
-echo "==> Installing meetnote[${EXTRAS}] via uv tool..."
-uv tool install --force "meetnote[${EXTRAS}] @ git+${REPO}@${REF}"
+if [ -n "$WHEEL_URL" ]; then
+    PKG_URL="$WHEEL_URL"
+else
+    case "$REF" in
+        v[0-9]*) PKG_URL="https://github.com/${REPO_SLUG}/archive/refs/tags/${REF}.tar.gz" ;;
+        *)       PKG_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/${REF}.tar.gz" ;;
+    esac
+fi
+
+echo "==> Installing meetnote[${EXTRAS}] from ${PKG_URL}..."
+uv tool install --force "meetnote[${EXTRAS}] @ ${PKG_URL}"
 
 export PATH="$HOME/.local/bin:$PATH"
 echo "==> Initializing config & running diagnostics..."

@@ -177,6 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tray = sub.add_parser("tray", help="Launch cross-platform System Tray / Menu Bar app (Windows, macOS, Linux)")
     p_tray.add_argument("--no-browser", action="store_true", help="Do not open the Web GUI automatically on launch")
     p_tray.add_argument("--no-hotkeys", action="store_true", help="Do not start the built-in global hotkey listener")
+    p_tray.add_argument("--debug", action="store_true", help="Enable verbose debug logging to stderr and tray.log")
 
     p_det = sub.add_parser("detect", help="Inspect active meeting presence (IDLE / IN_MEETING)")
     p_det.add_argument("--watch", action="store_true", help="Continuously stream JSON state transitions to stdout")
@@ -244,7 +245,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tray":
             from meetnote.tray import run_tray_app
 
-            run_tray_app(open_browser=not args.no_browser, enable_hotkeys=not args.no_hotkeys)
+            run_tray_app(
+                open_browser=not args.no_browser,
+                enable_hotkeys=not args.no_hotkeys,
+                debug=args.debug,
+            )
             return 0
 
         if args.command == "doctor":

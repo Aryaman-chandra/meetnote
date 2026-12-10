@@ -244,19 +244,42 @@ class WindowsPlatformBackend(PlatformBackend):
         except OSError:
             pass
 
+    def daemon_log_path(self) -> Path:
+        log_dir = self.default_data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir / "daemon.log"
+
     def spawn_detached_daemon(self, python_executable: str, host: str, port: int) -> None:
         flags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             | getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
-        subprocess.Popen(
-            [python_executable, "-m", "meetnote", "daemon", "--host", host, "--port", str(port)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-        )
+        log_file = None
+        try:
+            log_path = self.daemon_log_path()
+            # Simple rotation: keep previous log if current exceeds 5 MB
+            if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+                backup = log_path.with_suffix(".log.1")
+                if backup.exists():
+                    backup.unlink(missing_ok=True)
+                log_path.rename(backup)
+            log_file = log_path.open("ab")
+        except OSError as exc:
+            logger.debug("Could not open daemon log file: %s", exc)
+
+        out_target = log_file if log_file is not None else subprocess.DEVNULL
+        try:
+            subprocess.Popen(
+                [python_executable, "-m", "meetnote", "daemon", "--host", host, "--port", str(port)],
+                stdin=subprocess.DEVNULL,
+                stdout=out_target,
+                stderr=subprocess.STDOUT if log_file is not None else subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        finally:
+            if log_file is not None:
+                log_file.close()
 
     def _list_wasapi_devices(self) -> list[AudioDevice]:
         import pyaudiowpatch as pyaudio  # type: ignore[import-not-found]
@@ -402,5 +425,6 @@ class WindowsPlatformBackend(PlatformBackend):
         info["audio_backend"] = (
             "WASAPI loopback (PyAudioWPatch)" if has_wasapi else "DirectShow (ffmpeg fallback)"
         )
+        info["daemon_log"] = str(self.default_data_dir() / "logs" / "daemon.log")
         info["hints"] = hints
         return info

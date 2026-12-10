@@ -83,13 +83,26 @@ jobs:
       - name: Build wheel, sdist, and version-stamped double-click installers
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
           uv build
+          WHEEL=$(basename dist/*.whl)
+          WHEEL_URL="https://github.com/${REPO}/releases/download/${TAG}/${WHEEL}"
           mkdir -p release_assets
           cp dist/* release_assets/
-          sed "s/set \"MEETNOTE_REF=main\"/set \"MEETNOTE_REF=${TAG}\"/" scripts/Install-MeetNote.bat > release_assets/Install-MeetNote.bat
-          sed "s/MEETNOTE_REF:-main/MEETNOTE_REF:-${TAG}/" scripts/Install-MeetNote.command > release_assets/Install-MeetNote.command
+          sed -e "s|set \"MEETNOTE_REF=main\"|set \"MEETNOTE_REF=${TAG}\"|" \
+              -e "s|set \"MEETNOTE_WHEEL_URL=\"|set \"MEETNOTE_WHEEL_URL=${WHEEL_URL}\"|" \
+              scripts/Install-MeetNote.bat > release_assets/Install-MeetNote.bat
+          sed -e "s|MEETNOTE_REF:-main|MEETNOTE_REF:-${TAG}|" \
+              -e "s|MEETNOTE_WHEEL_URL:-|MEETNOTE_WHEEL_URL:-${WHEEL_URL}|" \
+              scripts/Install-MeetNote.command > release_assets/Install-MeetNote.command
           chmod +x release_assets/Install-MeetNote.command
-          cp scripts/install.sh scripts/install.ps1 release_assets/
+          sed -e "s|\"main\"|\"${TAG}\"|" \
+              -e "s|else { \"\" }|else { \"${WHEEL_URL}\" }|" \
+              scripts/install.ps1 > release_assets/install.ps1
+          sed -e "s|MEETNOTE_REF:-main|MEETNOTE_REF:-${TAG}|" \
+              -e "s|MEETNOTE_WHEEL_URL:-|MEETNOTE_WHEEL_URL:-${WHEEL_URL}|" \
+              scripts/install.sh > release_assets/install.sh
+          chmod +x release_assets/install.sh
           (cd release_assets && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           ls -la release_assets/
 
@@ -104,13 +117,13 @@ jobs:
 
           ---
 
-          ### Easy Install (No Terminal Needed!)
+          ### Easy Install (No Terminal or Git Needed!)
 
           #### Windows 10 / 11
           1. Download **\`Install-MeetNote.bat\`** from the Assets below.
           2. Double-click it *(if Windows SmartScreen asks, click **More info → Run anyway**)*.
-          3. When it finishes, MeetNote opens automatically and adds a **MeetNote** icon to your **Desktop**, **Start Menu**, and **Taskbar Tray**.
-          - *Zero virtual audio cables needed — uses native Windows speaker loopback!*
+          3. When it finishes, MeetNote opens automatically and adds a **MeetNote** icon to your **Desktop**, **Start Menu**, and **Taskbar Tray** *(on Windows 11, check the \`^\` hidden icons flyout in the taskbar and pin MeetNote)*.
+          - *Zero virtual audio cables and zero git required — uses native Windows WASAPI loopback!*
 
           #### macOS
           1. Download **\`Install-MeetNote.command\`** from the Assets below.
@@ -119,10 +132,8 @@ jobs:
           - *Tip for macOS speaker capture:* if prompted, install BlackHole 2ch and create a Multi-Output Device in **Audio MIDI Setup** (combining your headphones/speakers + BlackHole 2ch).
 
           #### Keyboard Shortcuts (Active Automatically in Tray App)
-          - **\`Alt + Shift + R\`** — Start / Stop recording
-          - **\`Alt + Shift + P\`** — Pause / Resume recording
-          - **\`Alt + Shift + B\`** — Bookmark current moment
-          - **\`Alt + Shift + M\`** — Open MeetNote Web UI
+          - **Windows:** **\`Ctrl + Alt + R\`** (Start/Stop), **\`Ctrl + Alt + P\`** (Pause/Resume), **\`Ctrl + Alt + B\`** (Bookmark), **\`Ctrl + Alt + M\`** (Open UI)
+          - **macOS / Linux:** **\`Alt + Shift + R\`** (Start/Stop), **\`Alt + Shift + P\`** (Pause/Resume), **\`Alt + Shift + B\`** (Bookmark), **\`Alt + Shift + M\`** (Open UI)
 
           ---
 
@@ -130,8 +141,9 @@ jobs:
           - **Linux / macOS:** \`curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sh -s -- ${TAG}\`
           - **Windows (PowerShell):** \`\$env:MEETNOTE_REF="${TAG}"; irm https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.ps1 | iex\`
 
-          ### Reporting Issues
-          Open a bug report and include the output of \`meetnote doctor --json\` (or a screenshot of the installer/Web UI).
+          ### Troubleshooting & Logs
+          - Logs live in \`%LOCALAPPDATA%\\MeetNote\\logs\\\` (Windows) or \`~/.local/share/meetnote/logs/\` (Linux).
+          - Run \`meetnote tray --debug\` or \`meetnote doctor --json\` and attach the output to any bug report.
           EOF
 
       - name: Create or update GitHub Release

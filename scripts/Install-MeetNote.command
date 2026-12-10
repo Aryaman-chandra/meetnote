@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# MeetNote Double-Click Installer for macOS
+# MeetNote Double-Click Installer for macOS (zero git / Xcode CLI tools required!)
 # Creates a clickable /Applications/MeetNote.app (Menu Bar tray + Web GUI + Global Hotkeys)
 set -euo pipefail
 
-# Release workflow stamps MEETNOTE_REF to the exact release tag (e.g. v0.2.0-beta.1)
-REPO="${MEETNOTE_REPO:-https://github.com/Aryaman-chandra/meetnote.git}"
+# Release workflow stamps MEETNOTE_REF and MEETNOTE_WHEEL_URL for each release tag
+REPO_SLUG="${MEETNOTE_REPO_SLUG:-Aryaman-chandra/meetnote}"
 REF="${1:-${MEETNOTE_REF:-main}}"
+WHEEL_URL="${MEETNOTE_WHEEL_URL:-}"
 
 echo "============================================================"
 echo "  MeetNote Installer for macOS"
@@ -39,8 +40,16 @@ else
     echo "    for full system speaker capture on macOS."
 fi
 
-echo "==> Installing MeetNote (local Whisper, Menu Bar Tray & Hotkeys)..."
-uv tool install --force "meetnote[local-stt,diarize-light,hotkey,tray] @ git+${REPO}@${REF}"
+if [ -n "$WHEEL_URL" ]; then
+    PKG_URL="$WHEEL_URL"
+elif [[ "$REF" =~ ^v[0-9] ]]; then
+    PKG_URL="https://github.com/${REPO_SLUG}/archive/refs/tags/${REF}.tar.gz"
+else
+    PKG_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/${REF}.tar.gz"
+fi
+
+echo "==> Installing MeetNote from ${PKG_URL}..."
+uv tool install --force "meetnote[local-stt,diarize-light,hotkey,tray] @ ${PKG_URL}"
 
 MEETNOTE_BIN="$(command -v meetnote || echo "$HOME/.local/bin/meetnote")"
 "$MEETNOTE_BIN" config --init >/dev/null || true

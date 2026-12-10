@@ -4,8 +4,9 @@ Cross-platform System Tray / Menu Bar companion (`meetnote tray`).
 Gives non-technical Windows, macOS, and Linux desktop users a single clickable icon:
 - Auto-starts the local MeetNote daemon
 - Optionally runs the global hotkey listener in the same process (macOS/Windows/X11)
-- Reflects live recording / paused / meeting-detected status via SSE
+- Reflects live recording / paused / meeting-detected status
 - Provides 1-click Start/Stop, Pause/Resume, Bookmark, Open Web GUI, and Quit
+- Logs diagnostics cleanly to `<data_dir>/logs/tray.log` and detects Windows isolated desktops
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import threading
 import urllib.request
 import webbrowser
 from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 from meetnote.config import ConfigManager
@@ -31,6 +34,59 @@ def is_tray_available() -> bool:
         importlib.util.find_spec("pystray") is not None
         and importlib.util.find_spec("PIL") is not None
     )
+
+
+def configure_tray_logging(log_dir: Path, *, debug: bool = False) -> Path:
+    """Attach a rotating file logger (and stderr handler in debug mode) for tray diagnostics."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "tray.log"
+    level = logging.DEBUG if debug else logging.INFO
+
+    root = logging.getLogger("meetnote")
+    root.setLevel(level)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(name)s: %(message)s")
+
+    has_file = any(
+        isinstance(h, RotatingFileHandler) and Path(getattr(h, "baseFilename", "")) == log_path
+        for h in root.handlers
+    )
+    if not has_file:
+        fh = RotatingFileHandler(log_path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        fh.setLevel(level)
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+
+    if debug and not any(isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler) for h in root.handlers):
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setLevel(logging.DEBUG)
+        sh.setFormatter(fmt)
+        root.addHandler(sh)
+
+    return log_path
+
+
+def check_windows_interactive_desktop() -> tuple[bool, str | None]:
+    """
+    On Windows, verify the taskbar shell window (`Shell_TrayWnd`) is reachable on the
+    current Win32 desktop. Processes launched inside isolated/sandboxed desktops cannot
+    register `Shell_NotifyIconW` tray icons or receive `WH_KEYBOARD_LL` global hotkeys.
+    """
+    if not sys.platform.startswith("win"):
+        return True, None
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None)  # type: ignore[attr-defined]
+        if not hwnd:
+            return (
+                False,
+                "Windows taskbar ('Shell_TrayWnd') is not reachable on this desktop. "
+                "Tray icons and global hotkeys require the interactive desktop (WinSta0\\Default). "
+                "Launch MeetNote from your Desktop shortcut, Start Menu, or a normal Windows terminal.",
+            )
+    except Exception as exc:
+        logger.debug("Shell_TrayWnd check skipped: %s", exc)
+    return True, None
 
 
 @dataclass
@@ -122,7 +178,7 @@ def _api_call(base_url: str, path: str, *, method: str = "GET", payload: Any | N
         return json.loads(raw) if "application/json" in resp.headers.get("content-type", "") else raw
 
 
-def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> None:
+def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True, debug: bool = False) -> None:
     """Launch the cross-platform MeetNote system tray / menu bar companion."""
     if not is_tray_available():
         raise RuntimeError(
@@ -134,6 +190,14 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> N
     from meetnote.cli import _ensure_daemon_running
 
     cfg = ConfigManager().load()
+    log_path = configure_tray_logging(cfg.data_path / "logs", debug=debug)
+    logger.info("MeetNote tray starting (logs -> %s)", log_path)
+
+    interactive_ok, desktop_warning = check_windows_interactive_desktop()
+    if not interactive_ok and desktop_warning:
+        logger.error(desktop_warning)
+        print(f"WARNING: {desktop_warning}", file=sys.stderr, flush=True)
+
     base_url = cfg.server_url
     _ensure_daemon_running(base_url, cfg.server.host, cfg.server.port)
 
@@ -146,13 +210,21 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> N
             from meetnote.hotkey import is_hotkey_available, run_hotkey_listener
 
             if is_hotkey_available():
+                def _run_hk() -> None:
+                    try:
+                        run_hotkey_listener()
+                    except Exception as exc:
+                        logger.warning("Tray hotkey listener stopped with error: %s", exc)
+
                 threading.Thread(
-                    target=run_hotkey_listener,
+                    target=_run_hk,
                     daemon=True,
                     name="meetnote-tray-hotkeys",
                 ).start()
+            else:
+                logger.info("pynput not installed; global hotkeys disabled in tray")
         except Exception as exc:
-            logger.debug("Optional tray hotkey listener skipped: %s", exc)
+            logger.warning("Optional tray hotkey listener failed to start: %s", exc)
 
     snap = TraySnapshot()
     stop_event = threading.Event()
@@ -165,14 +237,14 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> N
             snap.is_paused = bool(rec.get("is_paused", False))
             snap.elapsed_seconds = float(rec.get("elapsed_seconds", 0.0))
             snap.title = rec.get("title")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Tray recording status poll error: %s", exc)
         try:
             det = _api_call(base_url, "/api/detector/status", timeout=3.0)
             snap.in_meeting = det.get("state") == "IN_MEETING"
             snap.meeting_provider = det.get("provider")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Tray detector status poll error: %s", exc)
 
     def on_toggle_record(icon: Any, _item: Any) -> None:
         try:
@@ -235,8 +307,8 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> N
             icon.icon = icon_cache[snap.visual_state]
             icon.title = snap.tooltip
             icon.update_menu()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Tray icon sync failed: %s", exc)
 
     def poller(icon: Any) -> None:
         while not stop_event.is_set():
@@ -257,6 +329,7 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True) -> N
 
     def _setup(icon: Any) -> None:
         icon.visible = True
+        logger.info("Tray icon visible=%s (state=%s)", icon.visible, snap.visual_state)
         threading.Thread(target=poller, args=(icon,), daemon=True, name="meetnote-tray-poller").start()
 
     tray.run(setup=_setup)
