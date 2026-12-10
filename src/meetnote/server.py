@@ -60,7 +60,7 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
 
     app = FastAPI(
         title="MeetNote Local Daemon",
-        version="0.1.0",
+        version="0.2.0b1",
         lifespan=lifespan,
     )
     app.state.service = svc

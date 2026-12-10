@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "meetnote"
-version = "0.1.0"
+version = "0.2.0b1"
 description = "Local-first meeting recorder, timestamped transcriber, and structured note taker with unified CLI, Web GUI, and MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
