@@ -121,9 +121,29 @@ MeetNote exposes an **MCP Server** over both:
 ```
 
 ### Available MCP Capabilities
-- **Tools:** `get_recording_status`, `start_recording`, `stop_recording`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
+- **Tools:** `get_recording_status`, `get_meeting_detection_status`, `start_recording`, `stop_recording`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
 - **Resources:** `meetnote://meetings`, `meetnote://meetings/{id}/transcript`, `meetnote://meetings/{id}/notes`
 - **Prompts:** `analyze_meeting(meeting_id)`, `audit_decisions(meeting_id)`
+
+---
+
+## Local Deterministic Meeting Detector
+
+MeetNote includes a 100% local, zero-screen-scraping, near-0% CPU meeting detector built into the daemon (`meetnote detect` / `meetnote detect --watch`):
+
+1. **Tier 1 — Dedicated Media-Relay UDP CIDRs & Ports** (uniform across browsers & native clients; zero YouTube/QUIC false positives):
+   - **Google Meet** (`74.125.250.0/24`, `142.250.82.0/24` + IPv6 | UDP `19302–19309`)
+   - **Microsoft Teams** (`52.112.0.0/14`, `52.120.0.0/14` + IPv6 | UDP `3478–3481`)
+   - **Zoom** (published Zoom media CIDRs | UDP `8801–8810`)
+   - **Slack Huddles** (`99.77.128.0/18`, `52.55.192.0/19` | UDP `3478`, `22466`)
+   - **Discord** (Discord client voice UDP `50000–65535`)
+2. **Tier 2 — Native App Invariants:** Zoom `CptHost.exe` / `cpthost` active-meeting process invariant.
+3. **Tier 3 — Universal Fallback for Unlisted Platforms:** Detects full-duplex calls (an external browser/comm app simultaneously holding active mic + speaker streams, excluding MeetNote's own capture processes) for Jitsi, Webex, Whereby, WhatsApp Web, Gather, etc.
+
+**Debouncing & Keybinding Priority:**
+- `IDLE → IN_MEETING` after **5s** continuous signal; `IN_MEETING → IDLE` after **10s** clear.
+- Prompts **"Are you in a meeting?"** (OS popup + Web GUI banner) to confirm before recording.
+- **Keybindings ALWAYS win:** pressing your hotkey immediately starts/stops recording, cancels any pending popup, suppresses re-prompting for the rest of that meeting, and manual recordings are never auto-stopped.
 
 ---
 

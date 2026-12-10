@@ -44,11 +44,16 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if mcp_http_app is not None and hasattr(mcp, "session_manager"):
-            async with mcp.session_manager.run():
+        if svc.config.detector.enabled:
+            svc.detector.start_background()
+        try:
+            if mcp_http_app is not None and hasattr(mcp, "session_manager"):
+                async with mcp.session_manager.run():
+                    yield
+            else:
                 yield
-        else:
-            yield
+        finally:
+            await svc.detector.stop_background()
 
     app = FastAPI(
         title="MeetNote Local Daemon",
@@ -88,6 +93,26 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     @app.get("/api/doctor")
     async def doctor() -> dict[str, Any]:
         return svc.doctor()
+
+    # ------------------------------------------------------------------
+    # Deterministic Meeting Detector
+    # ------------------------------------------------------------------
+    @app.get("/api/detector/status")
+    async def detector_status() -> dict[str, Any]:
+        return svc.get_detector_status().model_dump(mode="json")
+
+    @app.post("/api/detector/poll")
+    async def detector_poll() -> dict[str, Any]:
+        st = await asyncio.to_thread(svc.detector.poll_once)
+        return st.model_dump(mode="json")
+
+    @app.post("/api/detector/respond")
+    async def detector_respond(payload: dict[str, str]) -> dict[str, Any]:
+        action = payload.get("action", "")
+        try:
+            return svc.respond_to_detector_prompt(action).model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Recording Controls

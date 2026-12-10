@@ -96,6 +96,25 @@ class HotkeyConfig(BaseModel):
     open_ui: str = "<alt>+<shift>+m"
 
 
+class CustomDetectorRuleConfig(BaseModel):
+    provider: str
+    cidrs: list[str] = Field(default_factory=list)
+    port_ranges: list[list[int]] = Field(default_factory=list)
+    process_hints: list[str] = Field(default_factory=list)
+
+
+class DetectorConfig(BaseModel):
+    enabled: bool = True
+    mode: str = "prompt"  # prompt | auto_record | passive | off
+    poll_interval_seconds: float = 2.5
+    enter_debounce_seconds: float = 5.0
+    exit_debounce_seconds: float = 10.0
+    prompt_timeout_seconds: int = 25
+    auto_stop_on_meeting_end: bool = True  # Applies ONLY to detector-started recordings (never manual)
+    enable_media_fallback: bool = True     # Tier 3 full-duplex fallback for unlisted meeting platforms
+    custom_rules: list[CustomDetectorRuleConfig] = Field(default_factory=list)
+
+
 class AppConfig(BaseModel):
     data_dir: str = Field(default_factory=lambda: str(default_data_dir()))
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -105,6 +124,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     processing: ProcessingConfig = Field(default_factory=ProcessingConfig)
     hotkey: HotkeyConfig = Field(default_factory=HotkeyConfig)
+    detector: DetectorConfig = Field(default_factory=DetectorConfig)
 
     @property
     def data_path(self) -> Path:

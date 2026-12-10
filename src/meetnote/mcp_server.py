@@ -106,6 +106,14 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
         return bridge.local.get_recording_status().model_dump_json(indent=2)
 
     @mcp.tool()
+    async def get_meeting_detection_status() -> str:
+        """Check deterministic meeting presence state (IDLE / IN_MEETING), detected provider, and signals."""
+        if _use_daemon():
+            data = await bridge.api_request("GET", "/api/detector/status")
+            return json.dumps(data, indent=2)
+        return bridge.local.get_detector_status().model_dump_json(indent=2)
+
+    @mcp.tool()
     async def start_recording(
         title: str | None = None,
         mic_device: str | None = None,

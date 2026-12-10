@@ -203,6 +203,18 @@ class AudioRecorder:
         with self._lock:
             self.audio_cfg = audio_cfg
 
+    def active_capture_pids(self) -> set[int]:
+        """Return PIDs of MeetNote's own audio capture subprocesses so detectors exclude them."""
+        pids: set[int] = set()
+        with self._lock:
+            if not self._active:
+                return pids
+            for handle in self._active.handles.values():
+                proc = getattr(handle, "proc", None)
+                if proc is not None and getattr(proc, "pid", None):
+                    pids.add(int(proc.pid))
+        return pids
+
     def status(self) -> RecordingStatus:
         with self._lock:
             if not self._active:

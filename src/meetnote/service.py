@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 from meetnote.audio import AudioRecorder, list_audio_devices
 from meetnote.config import AppConfig, ConfigManager
+from meetnote.detector.base import DetectorStatus
+from meetnote.detector.manager import MeetingDetectorManager
 from meetnote.platform import get_platform_backend
 from meetnote.models import (
     AudioDevice,
@@ -60,6 +63,18 @@ class MeetNoteService:
         self._progress: dict[str, ProcessingProgress] = {}
         self._tasks: dict[str, asyncio.Task[MeetingDetail]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.detector = MeetingDetectorManager(
+            self.config.detector,
+            get_recording_active=lambda: self.recorder.status().is_recording,
+            get_excluded_pids=lambda: {os.getpid()} | self.recorder.active_capture_pids(),
+            on_start_recording=lambda title: self.start_recording(
+                StartRecordingRequest(title=title), source="detector"
+            ),
+            on_stop_recording=lambda: self.stop_recording(
+                StopRecordingRequest(), source="detector"
+            ),
+            on_event=self._emit_event,
+        )
 
     # ------------------------------------------------------------------
     # Event broadcasting (for live Web GUI / SSE sync)
@@ -83,6 +98,10 @@ class MeetNoteService:
                 "type": "recording_status",
                 "data": self.get_recording_status().model_dump(mode="json"),
             }
+            yield {
+                "type": "detector_status",
+                "data": self.detector.status().model_dump(mode="json"),
+            }
             while True:
                 item = await queue.get()
                 yield item
@@ -99,8 +118,22 @@ class MeetNoteService:
         self.config = self.config_manager.save(new_config)
         self.store = MeetingStore(self.config.data_path)
         self.recorder.update_config(self.config.audio)
+        self.detector.update_config(self.config.detector)
         self._emit_event("config_updated", self.config.model_dump(mode="json"))
         return self.config
+
+    def get_detector_status(self) -> DetectorStatus:
+        return self.detector.status()
+
+    def respond_to_detector_prompt(self, action: str) -> DetectorStatus:
+        act = action.strip().lower()
+        if act in ("confirm", "record", "yes"):
+            self.detector.confirm_prompt()
+        elif act in ("dismiss", "no", "cancel"):
+            self.detector.dismiss_prompt()
+        else:
+            raise ValueError(f"Unknown detector prompt action: {action}")
+        return self.detector.status()
 
     def list_devices(self) -> list[AudioDevice]:
         return list_audio_devices()
@@ -121,7 +154,12 @@ class MeetNoteService:
     def get_recording_status(self) -> RecordingStatus:
         return self.recorder.status()
 
-    def start_recording(self, req: StartRecordingRequest | None = None) -> RecordingStatus:
+    def start_recording(
+        self,
+        req: StartRecordingRequest | None = None,
+        *,
+        source: str = "manual",
+    ) -> RecordingStatus:
         req = req or StartRecordingRequest()
         meeting = self.store.create_meeting(
             title=req.title,
@@ -145,11 +183,18 @@ class MeetNoteService:
         meeting.mic_device = status.mic_device
         meeting.system_device = status.system_device
         self.store.save_meeting(meeting)
+        if source == "manual":
+            self.detector.notify_manual_start()
         self._emit_event("recording_status", status.model_dump(mode="json"))
         self._emit_event("meeting_updated", meeting.model_dump(mode="json"))
         return status
 
-    def stop_recording(self, req: StopRecordingRequest | None = None) -> Meeting:
+    def stop_recording(
+        self,
+        req: StopRecordingRequest | None = None,
+        *,
+        source: str = "manual",
+    ) -> Meeting:
         req = req or StopRecordingRequest()
         result = self.recorder.stop()
         meeting_id = str(result["meeting_id"])
@@ -165,6 +210,8 @@ class MeetNoteService:
         meeting.status = MeetingStatus.RECORDED
         self.store.save_meeting(meeting)
 
+        if source == "manual":
+            self.detector.notify_manual_stop()
         self._emit_event("recording_status", self.get_recording_status().model_dump(mode="json"))
         self._emit_event("meeting_updated", meeting.model_dump(mode="json"))
 

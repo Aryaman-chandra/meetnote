@@ -17,6 +17,7 @@
       </div>
 
       <div class="record-bar">
+        <span id="meetingDetectedBadge" class="badge badge-recorded hidden"></span>
         <input id="newTitleInput" type="text" placeholder="Optional meeting title..." class="input-compact" />
         <div id="recIndicator" class="rec-indicator hidden">
           <span class="pulse-dot"></span>
@@ -30,6 +31,19 @@
         <button id="settingsBtn" class="btn btn-ghost">Settings</button>
       </div>
     </header>
+
+    <!-- Meeting Detected Confirmation Banner -->
+    <div id="meetingPromptBanner" class="meeting-prompt-banner hidden">
+      <div class="prompt-text">
+        <span class="prompt-dot"></span>
+        <strong id="promptBannerTitle">Are you in a meeting?</strong>
+        <span id="promptBannerBody" class="muted"></span>
+      </div>
+      <div class="prompt-actions">
+        <button id="promptConfirmBtn" class="btn btn-record">● Record Notes</button>
+        <button id="promptDismissBtn" class="btn btn-ghost">Not Now</button>
+      </div>
+    </div>
 
     <div class="workspace">
       <!-- Sidebar -->

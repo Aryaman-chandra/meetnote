@@ -6,6 +6,7 @@ const state = {
   devices: [],
   meetings: [],
   recording: { is_recording: false, elapsed_seconds: 0 },
+  detector: { state: "IDLE", provider: null, prompt_pending: false },
   recordingTimerHandle: null,
   selectedId: null,
   detail: null,
@@ -65,6 +66,45 @@ async function api(path, opts = {}) {
   }
   const ctype = res.headers.get("content-type") || "";
   return ctype.includes("application/json") ? res.json() : res.text();
+}
+
+function renderDetectorStatus(det) {
+  state.detector = det || { state: "IDLE" };
+  const badge = $("meetingDetectedBadge");
+  const banner = $("meetingPromptBanner");
+
+  if (det && det.state === "IN_MEETING") {
+    const prov = det.provider || "Meeting";
+    const recText = state.recording.is_recording ? "Recording" : "Not recording";
+    badge.textContent = `◉ ${prov} (${recText})`;
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+
+  if (det && det.prompt_pending && !state.recording.is_recording) {
+    const prov = det.provider || "Meeting";
+    $("promptBannerTitle").textContent = "Are you in a meeting?";
+    $("promptBannerBody").textContent = `${prov} detected. Start recording notes? (Your keybinding always takes priority.)`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+async function respondToMeetingPrompt(action) {
+  try {
+    const det = await api("/api/detector/respond", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    renderDetectorStatus(det);
+    if (action === "confirm") {
+      toast("Recording started — press your keybinding anytime to stop");
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 /* ---------- Recording State ---------- */
@@ -511,6 +551,23 @@ function openSettingsModal() {
       <div class="form-field"><label>OpenAI-Compatible Base URL</label><input id="cfgLlmBase" value="${esc(cfg.llm.api_base_url)}" /></div>
       <div class="form-field"><label>OpenAI-Compatible API Key</label><input id="cfgLlmKey" type="password" value="${esc(cfg.llm.api_key)}" /></div>
     </div>
+
+    <h3>Automatic Meeting Detector (100% Local, Keybindings Always Win)</h3>
+    <div class="form-grid">
+      <div class="form-field">
+        <label>Detection Action</label>
+        <select id="cfgDetMode">
+          <option value="prompt" ${cfg.detector?.mode === "prompt" ? "selected" : ""}>Popup confirmation ("Are you in a meeting?")</option>
+          <option value="passive" ${cfg.detector?.mode === "passive" ? "selected" : ""}>Passive status badge only (no popup)</option>
+          <option value="auto_record" ${cfg.detector?.mode === "auto_record" ? "selected" : ""}>Auto-record immediately</option>
+          <option value="off" ${cfg.detector?.mode === "off" ? "selected" : ""}>Off</option>
+        </select>
+      </div>
+      <div class="form-field"><label>Poll Interval (seconds)</label><input id="cfgDetPoll" type="number" step="0.5" min="1" value="${esc(cfg.detector?.poll_interval_seconds ?? 2.5)}" /></div>
+    </div>
+    <label class="form-check"><input type="checkbox" id="cfgDetEnabled" ${cfg.detector?.enabled !== false ? "checked" : ""} /> Enable deterministic meeting detector (Google Meet, Teams, Zoom, Slack, Discord)</label>
+    <label class="form-check"><input type="checkbox" id="cfgDetFallback" ${cfg.detector?.enable_media_fallback !== false ? "checked" : ""} /> Enable full-duplex fallback for unlisted meeting platforms</label>
+    <label class="form-check"><input type="checkbox" id="cfgDetAutoStop" ${cfg.detector?.auto_stop_on_meeting_end !== false ? "checked" : ""} /> Auto-stop detector-started recordings when meeting ends (never stops manual recordings)</label>
   `;
   $("settingsModal").classList.remove("hidden");
 }
@@ -538,6 +595,13 @@ async function saveSettings() {
   cfg.llm.ollama_base_url = $("cfgOllamaUrl").value.trim();
   cfg.llm.api_base_url = $("cfgLlmBase").value.trim();
   cfg.llm.api_key = $("cfgLlmKey").value.trim();
+
+  cfg.detector = cfg.detector || {};
+  cfg.detector.enabled = $("cfgDetEnabled").checked;
+  cfg.detector.mode = $("cfgDetMode").value;
+  cfg.detector.poll_interval_seconds = parseFloat($("cfgDetPoll").value) || 2.5;
+  cfg.detector.enable_media_fallback = $("cfgDetFallback").checked;
+  cfg.detector.auto_stop_on_meeting_end = $("cfgDetAutoStop").checked;
 
   try {
     await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
@@ -614,6 +678,14 @@ function connectEvents() {
   const es = new EventSource("/api/events");
   es.addEventListener("recording_status", (e) => {
     renderRecordingStatus(JSON.parse(e.data));
+    renderDetectorStatus(state.detector);
+  });
+  es.addEventListener("detector_status", (e) => {
+    renderDetectorStatus(JSON.parse(e.data));
+  });
+  es.addEventListener("meeting_prompt", (e) => {
+    const data = JSON.parse(e.data);
+    renderDetectorStatus({ ...state.detector, state: "IN_MEETING", provider: data.provider, prompt_pending: true });
   });
   es.addEventListener("meeting_updated", async (e) => {
     const m = JSON.parse(e.data);
@@ -655,6 +727,8 @@ function connectEvents() {
 /* ---------- Wire UI Events ---------- */
 function initEvents() {
   $("recToggleBtn").addEventListener("click", toggleRecording);
+  $("promptConfirmBtn").addEventListener("click", () => respondToMeetingPrompt("confirm"));
+  $("promptDismissBtn").addEventListener("click", () => respondToMeetingPrompt("dismiss"));
   $("refreshBtn").addEventListener("click", loadMeetings);
   $("settingsBtn").addEventListener("click", openSettingsModal);
   $("saveSettingsBtn").addEventListener("click", saveSettings);
@@ -748,8 +822,12 @@ async function boot() {
   initEvents();
   await loadProvidersAndConfig();
   await loadMeetings();
-  const rec = await api("/api/recording/status");
+  const [rec, det] = await Promise.all([
+    api("/api/recording/status"),
+    api("/api/detector/status"),
+  ]);
   renderRecordingStatus(rec);
+  renderDetectorStatus(det);
   connectEvents();
 }
 

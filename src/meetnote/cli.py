@@ -158,6 +158,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("--toggle", help="Shortcut to toggle recording (default from config.toml)")
     p_hk.add_argument("--ui", help="Shortcut to open Web GUI (default from config.toml)")
 
+    p_det = sub.add_parser("detect", help="Inspect active meeting presence (IDLE / IN_MEETING)")
+    p_det.add_argument("--watch", action="store_true", help="Continuously stream JSON state transitions to stdout")
+    p_det.add_argument("--json", action="store_true", help="Output raw JSON")
+
     p_cfg = sub.add_parser("config", help="Show config file path and current settings")
     p_cfg.add_argument("--init", action="store_true", help="Create default config.toml if missing")
 
@@ -300,8 +304,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "status":
+            det: dict[str, Any] = {"state": "IDLE", "provider": None}
             if _daemon_is_up(base_url):
                 st = _http_json(f"{base_url}/api/recording/status")
+                try:
+                    det = _http_json(f"{base_url}/api/detector/status")
+                except Exception:
+                    pass
             else:
                 st = {"is_recording": False, "elapsed_seconds": 0.0}
 
@@ -310,8 +319,15 @@ def main(argv: list[str] | None = None) -> int:
                     elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
                     out = {
                         "text": f"● REC {elapsed}",
-                        "tooltip": f"MeetNote recording: {st.get('title', '')}",
+                        "tooltip": f"MeetNote recording: {st.get('title', '')} (click or hotkey to stop)",
                         "class": "recording",
+                    }
+                elif det.get("state") == "IN_MEETING":
+                    prov = det.get("provider") or "Meeting"
+                    out = {
+                        "text": "◉ MEET",
+                        "tooltip": f"{prov} detected (not recording) — click or press hotkey to record",
+                        "class": "in-meeting",
                     }
                 else:
                     out = {"text": "", "tooltip": "MeetNote idle", "class": "idle"}
@@ -319,14 +335,80 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.json:
-                print(json.dumps(st, indent=2))
+                print(json.dumps({"recording": st, "detector": det}, indent=2))
                 return 0
 
             if st.get("is_recording"):
                 elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
                 print(f"RECORDING [{elapsed}] {st.get('title')} (id={st.get('meeting_id')})")
+            elif det.get("state") == "IN_MEETING":
+                print(f"IN_MEETING ({det.get('provider')}) — not recording (run `meetnote toggle` to record)")
             else:
                 print("Idle (not recording)")
+            return 0
+
+        if args.command == "detect":
+            if args.watch:
+                from meetnote.detector.manager import build_default_detectors
+                from meetnote.detector.state_machine import MeetingStateMachine
+
+                detectors = build_default_detectors(cfg.detector)
+                sm = MeetingStateMachine(
+                    enter_debounce_seconds=cfg.detector.enter_debounce_seconds,
+                    exit_debounce_seconds=cfg.detector.exit_debounce_seconds,
+                )
+                print(
+                    json.dumps({"state": sm.state.value, "provider": None, "event": "startup"}),
+                    flush=True,
+                )
+                try:
+                    while True:
+                        signals = []
+                        for d in detectors:
+                            signals.extend(d.detect())
+                        tr = sm.update(signals)
+                        if tr.changed:
+                            print(
+                                json.dumps(
+                                    {
+                                        "state": tr.new_state.value,
+                                        "provider": tr.provider,
+                                        "tier": tr.tier.value if tr.tier else None,
+                                        "signals": [s.model_dump(mode="json") for s in tr.signals],
+                                    }
+                                ),
+                                flush=True,
+                            )
+                        time.sleep(max(0.5, float(cfg.detector.poll_interval_seconds)))
+                except KeyboardInterrupt:
+                    return 0
+
+            info: dict[str, Any] | None = None
+            if _daemon_is_up(base_url):
+                try:
+                    info = _http_json(f"{base_url}/api/detector/status")
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+            if info is None:
+                from meetnote.detector.manager import build_default_detectors
+
+                signals = []
+                for d in build_default_detectors(cfg.detector):
+                    signals.extend(d.detect())
+                info = {
+                    "state": "IN_MEETING" if signals else "IDLE",
+                    "provider": signals[0].provider if signals else None,
+                    "signals": [s.model_dump(mode="json") for s in signals],
+                }
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                st_str = info.get("state", "IDLE")
+                prov = info.get("provider")
+                print(f"{st_str}" + (f" ({prov})" if prov else ""))
+                for sig in info.get("signals", []):
+                    print(f"  - [{sig['tier']}] {sig['provider']}: {sig['reason']}")
             return 0
 
         if args.command == "config":
