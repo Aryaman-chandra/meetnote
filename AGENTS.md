@@ -31,8 +31,9 @@ Never duplicate business logic inside CLI, REST routes, JS, or MCP tool handlers
 | `src/meetnote/service.py` | Unified `MeetNoteService` (single source of truth + SSE event bus) |
 | `src/meetnote/server.py` | FastAPI local daemon (`/api/*`, `/api/events`, `/mcp`, static Web GUI) |
 | `src/meetnote/mcp_server.py` | Official MCP SDK 2.x `MCPServer` (tools, resources, prompts; proxies to running daemon or falls back to local `MeetNoteService`) |
-| `src/meetnote/cli.py` | Thin stdlib-HTTP CLI with auto-daemon spawn (`toggle`, `pause`, `resume`, `toggle-pause`, `mark`, `import`, `process`, `detect`, `doctor`, `hotkey`, `mcp`, `ui`) |
+| `src/meetnote/cli.py` | Thin stdlib-HTTP CLI with auto-daemon spawn (`toggle`, `pause`, `resume`, `toggle-pause`, `mark`, `import`, `process`, `detect`, `doctor`, `hotkey`, `tray`, `mcp`, `ui`) |
 | `src/meetnote/hotkey.py` | Optional `pynput` cross-platform global hotkey daemon (macOS, Windows, X11) |
+| `src/meetnote/tray.py` | Optional `pystray` + `Pillow` cross-platform System Tray / Menu Bar app (launches daemon + tray icon + hotkeys + Web GUI) |
 | `tests/` | Unit & integration tests (`test_meetnote.py`, `test_platform.py`, `test_detector.py`, `test_bookmarks_pause_import.py`) |
 
 ---

@@ -174,6 +174,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("--toggle", help="Shortcut to toggle recording (default from config.toml)")
     p_hk.add_argument("--ui", help="Shortcut to open Web GUI (default from config.toml)")
 
+    p_tray = sub.add_parser("tray", help="Launch cross-platform System Tray / Menu Bar app (Windows, macOS, Linux)")
+    p_tray.add_argument("--no-browser", action="store_true", help="Do not open the Web GUI automatically on launch")
+    p_tray.add_argument("--no-hotkeys", action="store_true", help="Do not start the built-in global hotkey listener")
+
     p_det = sub.add_parser("detect", help="Inspect active meeting presence (IDLE / IN_MEETING)")
     p_det.add_argument("--watch", action="store_true", help="Continuously stream JSON state transitions to stdout")
     p_det.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -235,6 +239,12 @@ def main(argv: list[str] | None = None) -> int:
             from meetnote.hotkey import run_hotkey_listener
 
             run_hotkey_listener(toggle_shortcut=args.toggle, ui_shortcut=args.ui)
+            return 0
+
+        if args.command == "tray":
+            from meetnote.tray import run_tray_app
+
+            run_tray_app(open_browser=not args.no_browser, enable_hotkeys=not args.no_hotkeys)
             return 0
 
         if args.command == "doctor":

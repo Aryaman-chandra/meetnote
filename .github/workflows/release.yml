@@ -80,68 +80,58 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build wheel and sdist
+      - name: Build wheel, sdist, and version-stamped double-click installers
         run: |
+          TAG="${{ steps.meta.outputs.tag }}"
           uv build
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          ls -la dist/
+          mkdir -p release_assets
+          cp dist/* release_assets/
+          sed "s/set \"MEETNOTE_REF=main\"/set \"MEETNOTE_REF=${TAG}\"/" scripts/Install-MeetNote.bat > release_assets/Install-MeetNote.bat
+          sed "s/MEETNOTE_REF:-main/MEETNOTE_REF:-${TAG}/" scripts/Install-MeetNote.command > release_assets/Install-MeetNote.command
+          chmod +x release_assets/Install-MeetNote.command
+          cp scripts/install.sh scripts/install.ps1 release_assets/
+          (cd release_assets && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          ls -la release_assets/
 
       - name: Generate release notes
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           REPO="${{ github.repository }}"
-          WHEEL=$(basename dist/*.whl)
           cat <<EOF > release_notes.md
           ## MeetNote ${TAG}
 
-          Local-first cross-platform meeting recorder, verbatim timestamped transcriber, deterministic meeting detector, and two-way MCP server.
+          Local-first meeting recorder, verbatim timestamped transcriber, deterministic meeting detector, and two-way MCP server.
 
-          ### Quick Install for Testers
+          ---
 
-          #### Windows 10 / 11 (PowerShell — Native WASAPI Loopback, zero virtual cables)
-          \`\`\`powershell
-          # 1. Install ffmpeg & uv (one-time)
-          winget install Gyan.FFmpeg astral-sh.uv
+          ### Easy Install (No Terminal Needed!)
 
-          # 2. Install MeetNote directly from this release wheel (download ${WHEEL} below)
-          uv tool install --force "${WHEEL}[local-stt,diarize-light,windows,hotkey]"
+          #### Windows 10 / 11
+          1. Download **\`Install-MeetNote.bat\`** from the Assets below.
+          2. Double-click it *(if Windows SmartScreen asks, click **More info → Run anyway**)*.
+          3. When it finishes, MeetNote opens automatically and adds a **MeetNote** icon to your **Desktop**, **Start Menu**, and **Taskbar Tray**.
+          - *Zero virtual audio cables needed — uses native Windows speaker loopback!*
 
-          # Or via one-line installer script (when repo is public):
-          # irm https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.ps1 | iex
+          #### macOS
+          1. Download **\`Install-MeetNote.command\`** from the Assets below.
+          2. **Right-click → Open** *(required the first time on macOS for unsigned scripts)*.
+          3. When it finishes, **\`MeetNote.app\`** is added to your **Applications** folder and launches into your **Menu Bar**.
+          - *Tip for macOS speaker capture:* if prompted, install BlackHole 2ch and create a Multi-Output Device in **Audio MIDI Setup** (combining your headphones/speakers + BlackHole 2ch).
 
-          # 3. Verify setup & launch
-          meetnote config --init
-          meetnote doctor
-          meetnote ui
-          \`\`\`
+          #### Keyboard Shortcuts (Active Automatically in Tray App)
+          - **\`Alt + Shift + R\`** — Start / Stop recording
+          - **\`Alt + Shift + P\`** — Pause / Resume recording
+          - **\`Alt + Shift + B\`** — Bookmark current moment
+          - **\`Alt + Shift + M\`** — Open MeetNote Web UI
 
-          #### macOS (Homebrew + BlackHole Loopback)
-          \`\`\`bash
-          # 1. Install prerequisites (one-time)
-          brew install ffmpeg blackhole-2ch uv
+          ---
 
-          # 2. Install MeetNote from this release wheel (download ${WHEEL} below)
-          uv tool install --force "./${WHEEL}[local-stt,diarize-light,hotkey]"
-
-          # Or via one-line installer script (when repo is public):
-          # curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sh -s -- ${TAG}
-
-          # 3. Verify setup & launch
-          meetnote config --init
-          meetnote doctor
-          meetnote ui
-          \`\`\`
-
-          #### Linux (PipeWire / PulseAudio)
-          \`\`\`bash
-          uv tool install --force "./${WHEEL}[local-stt,diarize-light]"
-          meetnote config --init
-          meetnote doctor
-          meetnote ui
-          \`\`\`
+          ### One-Line CLI Install (Linux / Technical Users)
+          - **Linux / macOS:** \`curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sh -s -- ${TAG}\`
+          - **Windows (PowerShell):** \`\$env:MEETNOTE_REF="${TAG}"; irm https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.ps1 | iex\`
 
           ### Reporting Issues
-          Please include the output of \`meetnote doctor --json\` in any bug report!
+          Open a bug report and include the output of \`meetnote doctor --json\` (or a screenshot of the installer/Web UI).
           EOF
 
       - name: Create or update GitHub Release
@@ -154,10 +144,10 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* scripts/install.sh scripts/install.ps1 --clobber
+            gh release upload "$TAG" release_assets/* --clobber
           else
             gh release create "$TAG" \
-              dist/* scripts/install.sh scripts/install.ps1 \
+              release_assets/* \
               --title "MeetNote ${TAG}" \
               --notes-file release_notes.md \
               --generate-notes \

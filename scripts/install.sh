@@ -18,7 +18,7 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 if [ "$OS" = "Darwin" ]; then
-    EXTRAS="local-stt,diarize-light,hotkey"
+    EXTRAS="local-stt,diarize-light,hotkey,tray"
 else
     EXTRAS="local-stt,diarize-light"
 fi
@@ -36,5 +36,5 @@ echo "MeetNote installed! Quick commands:"
 echo "  meetnote ui       # Open the local Web GUI (http://127.0.0.1:8765)"
 echo "  meetnote toggle   # Start / stop recording"
 if [ "$OS" = "Darwin" ]; then
-    echo "  meetnote hotkey   # Global shortcuts (Alt+Shift+R toggle, Alt+Shift+P pause, Alt+Shift+B mark)"
+    echo "  meetnote tray     # Launch Menu Bar icon + Web GUI + Global Hotkeys"
 fi

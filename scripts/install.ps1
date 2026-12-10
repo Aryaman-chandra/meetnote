@@ -25,8 +25,8 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     }
 }
 
-Write-Host "==> Installing meetnote[local-stt,diarize-light,windows,hotkey] via uv tool..." -ForegroundColor Cyan
-uv tool install --force "meetnote[local-stt,diarize-light,windows,hotkey] @ git+${Repo}@${Ref}"
+Write-Host "==> Installing meetnote[local-stt,diarize-light,windows,hotkey,tray] via uv tool..." -ForegroundColor Cyan
+uv tool install --force "meetnote[local-stt,diarize-light,windows,hotkey,tray] @ git+${Repo}@${Ref}"
 
 Write-Host "==> Initializing config & running diagnostics..." -ForegroundColor Cyan
 meetnote config --init | Out-Null
@@ -34,6 +34,6 @@ meetnote doctor
 
 Write-Host ""
 Write-Host "MeetNote installed! Quick commands:" -ForegroundColor Green
+Write-Host "  meetnote tray     # Launch System Tray icon + Web GUI + Global Hotkeys"
 Write-Host "  meetnote ui       # Open the local Web GUI (http://127.0.0.1:8765)"
-Write-Host "  meetnote hotkey   # Global shortcuts (Alt+Shift+R toggle, Alt+Shift+P pause, Alt+Shift+B mark)"
 Write-Host "  meetnote toggle   # Start / stop recording directly"

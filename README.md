@@ -23,14 +23,16 @@ meetnote config --init
 ```
 
 ### macOS (AVFoundation + BlackHole Loopback)
-Prerequisites: `brew install ffmpeg blackhole-2ch`
+**Easy install (no terminal needed):** download `Install-MeetNote.command` from the latest GitHub Release → Right-click → Open (creates clickable `/Applications/MeetNote.app` with Menu Bar tray icon).
+
+Or via CLI (`brew install ffmpeg blackhole-2ch`):
 1. Open **Audio MIDI Setup** → click **+** → **Create Multi-Output Device** → check your headphones/speakers AND **BlackHole 2ch** → set it as your system output.
-2. Install MeetNote (with optional global hotkey listener):
+2. Install MeetNote (with Menu Bar tray + global hotkeys):
 ```bash
-uv tool install --editable ".[local-stt,diarize-light,hotkey]"
+uv tool install --editable ".[local-stt,diarize-light,hotkey,tray]"
 meetnote doctor
 meetnote config --init
-meetnote hotkey   # Alt+Shift+R toggles recording, Alt+Shift+M opens Web GUI
+meetnote tray     # Launches Menu Bar icon + Web GUI + Global Hotkeys
 ```
 3. Optional auto-start LaunchAgent:
 ```bash
@@ -39,12 +41,14 @@ launchctl load ~/Library/LaunchAgents/com.meetnote.daemon.plist
 ```
 
 ### Windows 10 / 11 (Native WASAPI Loopback — Zero Virtual Cables!)
-Prerequisites: `winget install Gyan.FFmpeg` (for `mixed.opus` playback generation).
+**Easy install (no terminal needed):** download `Install-MeetNote.bat` from the latest GitHub Release → Double-click (creates clickable **MeetNote** Desktop & Start Menu shortcuts launching the taskbar tray icon + Web GUI).
+
+Or via PowerShell (`winget install Gyan.FFmpeg`):
 ```powershell
-uv tool install --editable ".[local-stt,diarize-light,windows,hotkey]"
+uv tool install --editable ".[local-stt,diarize-light,windows,hotkey,tray]"
 meetnote doctor
 meetnote config --init
-meetnote hotkey   # Alt+Shift+R toggles recording, Alt+Shift+M opens Web GUI
+meetnote tray     # Launches System Tray icon + Web GUI + Global Hotkeys
 ```
 Optional auto-start at login:
 ```powershell
