@@ -10,13 +10,20 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from meetnote.audio import AudioRecorder, list_audio_devices
+from meetnote.audio import (
+    AudioRecorder,
+    build_mixed_audio,
+    get_wav_duration,
+    list_audio_devices,
+    transcode_to_wav,
+)
 from meetnote.config import AppConfig, ConfigManager
 from meetnote.detector.base import DetectorStatus
 from meetnote.detector.manager import MeetingDetectorManager
 from meetnote.platform import get_platform_backend
 from meetnote.models import (
     AudioDevice,
+    Bookmark,
     Meeting,
     MeetingDetail,
     MeetingNotes,
@@ -258,6 +265,149 @@ class MeetNoteService:
             "action": "started",
             "recording": started.model_dump(mode="json"),
         }
+
+    def pause_recording(self) -> RecordingStatus:
+        status = self.recorder.pause()
+        self._emit_event("recording_status", status.model_dump(mode="json"))
+        return status
+
+    def resume_recording(self) -> RecordingStatus:
+        status = self.recorder.resume()
+        self._emit_event("recording_status", status.model_dump(mode="json"))
+        return status
+
+    def toggle_pause(self) -> RecordingStatus:
+        status = self.get_recording_status()
+        if not status.is_recording:
+            raise RuntimeError("No active recording to pause or resume")
+        if status.is_paused:
+            return self.resume_recording()
+        return self.pause_recording()
+
+    # ------------------------------------------------------------------
+    # Bookmarks & Audio/Video Import
+    # ------------------------------------------------------------------
+    def add_bookmark(
+        self,
+        meeting_id: str | None = None,
+        label: str = "",
+        timestamp_seconds: float | None = None,
+    ) -> Bookmark:
+        rec_status = self.get_recording_status()
+        targeted_active = False
+
+        if meeting_id is None:
+            if not rec_status.is_recording or not rec_status.meeting_id:
+                raise RuntimeError("No active recording to bookmark")
+            meeting_id = rec_status.meeting_id
+            targeted_active = True
+            if timestamp_seconds is None:
+                timestamp_seconds = rec_status.elapsed_seconds
+        else:
+            if rec_status.is_recording and rec_status.meeting_id == meeting_id:
+                targeted_active = True
+                if timestamp_seconds is None:
+                    timestamp_seconds = rec_status.elapsed_seconds
+
+        meeting = self.store.get_meeting(meeting_id)
+        if not meeting:
+            raise KeyError(f"Meeting not found: {meeting_id}")
+
+        ts = 0.0 if timestamp_seconds is None else max(0.0, float(timestamp_seconds))
+        bm = Bookmark(
+            timestamp_seconds=round(ts, 2),
+            label=(label or "").strip(),
+        )
+        meeting.bookmarks.append(bm)
+        meeting.bookmarks.sort(key=lambda b: b.timestamp_seconds)
+        self.store.save_meeting(meeting)
+        self.store.refresh_markdown_artifacts(meeting.id)
+
+        if targeted_active:
+            self.recorder.backend.send_notification(
+                f"Bookmark Added [{bm.timestamp_formatted}]",
+                bm.label or meeting.title,
+                enabled=self.config.audio.notify,
+            )
+
+        self._emit_event(
+            "bookmark_added",
+            {"meeting_id": meeting.id, "bookmark": bm.model_dump(mode="json")},
+        )
+        self._emit_event("meeting_updated", meeting.model_dump(mode="json"))
+        return bm
+
+    def delete_bookmark(self, meeting_id: str, bookmark_id: str) -> Meeting:
+        meeting = self.store.get_meeting(meeting_id)
+        if not meeting:
+            raise KeyError(f"Meeting not found: {meeting_id}")
+        before = len(meeting.bookmarks)
+        meeting.bookmarks = [b for b in meeting.bookmarks if b.id != bookmark_id]
+        if len(meeting.bookmarks) == before:
+            raise KeyError(f"Bookmark not found: {bookmark_id}")
+        self.store.save_meeting(meeting)
+        self.store.refresh_markdown_artifacts(meeting.id)
+        self._emit_event("meeting_updated", meeting.model_dump(mode="json"))
+        return meeting
+
+    def import_audio(
+        self,
+        file_path: Path,
+        *,
+        title: str | None = None,
+        track: str = "system",
+        tags: list[str] | None = None,
+    ) -> Meeting:
+        track_norm = (track or "system").strip().lower()
+        if track_norm not in ("system", "mic"):
+            raise ValueError(f"Invalid track '{track}'. Expected 'system' or 'mic'.")
+
+        src = Path(file_path).expanduser().resolve()
+        if not src.exists() or not src.is_file():
+            raise FileNotFoundError(f"Audio/video file not found: {file_path}")
+
+        derived_title = src.stem.replace("_", " ").replace("-", " ").strip()
+        final_title = (title or "").strip() or derived_title or "Imported Recording"
+
+        meeting = self.store.create_meeting(
+            title=final_title,
+            status=MeetingStatus.RECORDED,
+            tags=tags or [],
+        )
+        try:
+            meeting_dir = Path(meeting.directory)
+            target_wav = meeting_dir / ("mic.wav" if track_norm == "mic" else "system.wav")
+            transcode_to_wav(
+                src,
+                target_wav,
+                sample_rate=self.config.audio.sample_rate,
+                channels=self.config.audio.channels,
+            )
+            duration = get_wav_duration(target_wav)
+
+            meeting.audio.mic_path = str(target_wav) if track_norm == "mic" else None
+            meeting.audio.system_path = str(target_wav) if track_norm == "system" else None
+            meeting.audio.mixed_path = None
+
+            if self.config.audio.generate_mixed_opus:
+                mixed = build_mixed_audio(
+                    Path(meeting.audio.mic_path) if meeting.audio.mic_path else None,
+                    Path(meeting.audio.system_path) if meeting.audio.system_path else None,
+                    meeting_dir / "mixed.opus",
+                )
+                if mixed and mixed.exists():
+                    meeting.audio.mixed_path = str(mixed)
+
+            meeting.duration_seconds = round(duration, 2)
+            meeting.ended_at = meeting.created_at
+            meeting.status = MeetingStatus.RECORDED
+            self.store.save_meeting(meeting)
+        except Exception:
+            self.store.delete_meeting(meeting.id, delete_files=True)
+            raise
+
+        self._emit_event("meeting_updated", meeting.model_dump(mode="json"))
+        return meeting
 
     # ------------------------------------------------------------------
     # Meetings, Transcripts, Notes & Search

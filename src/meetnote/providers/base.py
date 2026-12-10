@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Generic, TypeVar
 
 from meetnote.config import AppConfig
-from meetnote.models import MeetingNotes, ProviderInfo, TranscriptSegment
+from meetnote.models import Bookmark, MeetingNotes, ProviderInfo, TranscriptSegment
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -98,6 +98,7 @@ class LLMProvider(ABC):
         config: AppConfig,
         model_override: str | None = None,
         extra_instructions: str | None = None,
+        bookmarks: list[Bookmark] | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> MeetingNotes | None:
         """Extract timestamped breakdown, decisions, and action items from transcript."""

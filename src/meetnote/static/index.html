@@ -23,6 +23,8 @@
           <span class="pulse-dot"></span>
           <span id="recTimer">00:00</span>
         </div>
+        <button id="recMarkBtn" class="btn btn-bookmark hidden" title="Bookmark current moment">★ Mark</button>
+        <button id="recPauseBtn" class="btn btn-secondary hidden" title="Pause or resume recording">⏸ Pause</button>
         <button id="recToggleBtn" class="btn btn-record">● Start Recording</button>
       </div>
 
@@ -67,7 +69,11 @@
         <div id="searchResultsPanel" class="search-results hidden"></div>
         <div class="sidebar-header">
           <span>Meetings</span>
-          <button id="refreshBtn" class="btn-icon" title="Refresh">↻</button>
+          <div class="sidebar-header-actions">
+            <button id="importAudioBtn" class="btn-import" title="Import external audio or video file">↑ Import</button>
+            <input id="importFileInput" type="file" accept="audio/*,video/*" class="hidden" />
+            <button id="refreshBtn" class="btn-icon" title="Refresh">↻</button>
+          </div>
         </div>
         <div id="meetingsList" class="meetings-list"></div>
       </aside>
@@ -115,6 +121,16 @@
               <button class="track-btn" data-track="system">Speaker (Remote)</button>
             </div>
             <audio id="audioPlayer" controls preload="metadata"></audio>
+          </div>
+
+          <!-- Bookmarks Bar -->
+          <div id="bookmarksBar" class="bookmarks-bar">
+            <span class="bookmarks-label">★ Bookmarks</span>
+            <div id="bookmarksList" class="bookmarks-list"></div>
+            <div class="bookmark-add-form">
+              <input id="bookmarkLabelInput" type="text" placeholder="Add bookmark at playhead..." class="input-bookmark" />
+              <button id="addBookmarkBtn" class="btn btn-secondary btn-sm">★ Add</button>
+            </div>
           </div>
 
           <!-- Processing Controls -->

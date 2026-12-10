@@ -9,8 +9,10 @@ and decisions directly back into MeetNote (immediately reflected in CLI & Web GU
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,7 +21,10 @@ from mcp.server.mcpserver import MCPServer
 from meetnote.config import ConfigManager
 from meetnote.models import (
     ActionItem,
+    AddBookmarkRequest,
+    Bookmark,
     DecisionItem,
+    ImportPathRequest,
     MeetingNotes,
     MeetingStatus,
     OpenQuestion,
@@ -30,7 +35,11 @@ from meetnote.models import (
     StopRecordingRequest,
     TopicBreakdown,
 )
-from meetnote.providers.llm import NOTES_JSON_SCHEMA_HINT, format_transcript_for_llm
+from meetnote.providers.llm import (
+    NOTES_JSON_SCHEMA_HINT,
+    format_bookmarks_for_llm,
+    format_transcript_for_llm,
+)
 from meetnote.service import MeetNoteService
 
 logger = logging.getLogger(__name__)
@@ -140,6 +149,85 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
             )
             return json.dumps(data, indent=2)
         return bridge.local.stop_recording(req).model_dump_json(indent=2)
+
+    @mcp.tool()
+    async def pause_recording() -> str:
+        """Pause the currently active recording without ending the meeting."""
+        if _use_daemon():
+            data = await bridge.api_request("POST", "/api/recording/pause")
+            return json.dumps(data, indent=2)
+        return bridge.local.pause_recording().model_dump_json(indent=2)
+
+    @mcp.tool()
+    async def resume_recording() -> str:
+        """Resume a paused meeting recording into a seamless continuous audio file."""
+        if _use_daemon():
+            data = await bridge.api_request("POST", "/api/recording/resume")
+            return json.dumps(data, indent=2)
+        return bridge.local.resume_recording().model_dump_json(indent=2)
+
+    @mcp.tool()
+    async def add_bookmark(
+        label: str = "",
+        meeting_id: str | None = None,
+        timestamp_seconds: float | None = None,
+    ) -> str:
+        """
+        Add a timestamped bookmark to the active recording (when meeting_id is None)
+        or retroactively to any existing meeting.
+        """
+        req = AddBookmarkRequest(label=label, timestamp_seconds=timestamp_seconds)
+        if _use_daemon():
+            path = (
+                "/api/recording/bookmark"
+                if meeting_id is None
+                else f"/api/meetings/{meeting_id}/bookmarks"
+            )
+            data = await bridge.api_request("POST", path, json_body=req.model_dump(mode="json"))
+            return json.dumps(data, indent=2)
+        bm = bridge.local.add_bookmark(
+            meeting_id=meeting_id,
+            label=label,
+            timestamp_seconds=timestamp_seconds,
+        )
+        return bm.model_dump_json(indent=2)
+
+    @mcp.tool()
+    async def list_bookmarks(meeting_id: str) -> str:
+        """List all user-marked bookmarks (timestamps and labels) for a meeting."""
+        if _use_daemon():
+            data = await bridge.api_request("GET", f"/api/meetings/{meeting_id}")
+            bms = data.get("bookmarks") or data.get("meeting", {}).get("bookmarks", [])
+            return json.dumps(bms, indent=2)
+        detail = bridge.local.get_meeting_detail(meeting_id)
+        return json.dumps([b.model_dump(mode="json") for b in detail.meeting.bookmarks], indent=2)
+
+    @mcp.tool()
+    async def import_audio(
+        file_path: str,
+        title: str | None = None,
+        track: str = "system",
+    ) -> str:
+        """
+        Import an external local audio or video file (.mp3, .m4a, .wav, .ogg, .opus, .flac, .mp4, .mkv, .webm)
+        into MeetNote as a recorded meeting ready for transcription and analysis.
+        """
+        req = ImportPathRequest(file_path=file_path, title=title, track=track)
+        if _use_daemon():
+            data = await bridge.api_request(
+                "POST",
+                "/api/meetings/import-path",
+                json_body=req.model_dump(mode="json"),
+                timeout=300.0,
+            )
+            return json.dumps(data, indent=2)
+        meeting = await asyncio.to_thread(
+            bridge.local.import_audio,
+            Path(file_path),
+            title=title,
+            track=track,
+        )
+        return meeting.model_dump_json(indent=2)
 
     @mcp.tool()
     async def list_meetings(limit: int = 20, status: str | None = None) -> str:
@@ -378,6 +466,15 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
     async def analyze_meeting(meeting_id: str) -> str:
         """Produce a thorough timestamped breakdown, decisions, and action items, then save them."""
         transcript = await get_transcript(meeting_id, format="markdown")
+        bm_raw = json.loads(await list_bookmarks(meeting_id))
+        bookmarks = [Bookmark.model_validate(b) for b in bm_raw] if bm_raw else []
+        bm_formatted = format_bookmarks_for_llm(bookmarks)
+        bm_section = (
+            "\nUser-Bookmarked Key Moments (PAY SPECIAL ATTENTION to what was discussed, decided, "
+            f"or assigned around these exact timestamps):\n{bm_formatted}\n\n"
+            if bm_formatted
+            else ""
+        )
         return (
             f"Analyze meeting `{meeting_id}` thoroughly. Unlike generic summaries, preserve "
             "EXACTLY what was said, debated, and decided, with exact timestamp citations.\n\n"
@@ -389,7 +486,8 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
             f"   - Action Items with owner, deadline (if mentioned), and [timestamp]\n"
             f"   - Open Questions / Unresolved Risks with [timestamp]\n"
             f"3. Call the `save_notes` tool for meeting `{meeting_id}` with the structured fields "
-            f"following this schema:\n{NOTES_JSON_SCHEMA_HINT}\n\n"
+            f"following this schema:\n{NOTES_JSON_SCHEMA_HINT}\n"
+            f"{bm_section}"
             f"Transcript:\n{transcript}"
         )
 

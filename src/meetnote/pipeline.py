@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 from collections.abc import Callable
@@ -201,14 +202,22 @@ async def run_processing_pipeline(
                 raise RuntimeError(f"LLM provider '{llm_name}' unavailable: {l_reason}")
 
             emit("extracting_notes", 0.78, f"Extracting timestamped breakdown & decisions ({llm_name})...")
-            notes = await llm_provider.extract_notes(
-                meeting_title=meeting.title,
-                segments=segments,
-                config=config,
-                model_override=req.llm_model,
-                extra_instructions=req.extra_instructions,
-                on_progress=lambda p, m: emit("extracting_notes", 0.78 + p * 0.20, m),
+            latest_meeting = store.get_meeting(meeting_id) or meeting
+            extract_kwargs: dict[str, object] = {
+                "meeting_title": latest_meeting.title,
+                "segments": segments,
+                "config": config,
+                "model_override": req.llm_model,
+                "extra_instructions": req.extra_instructions,
+                "on_progress": lambda p, m: emit("extracting_notes", 0.78 + p * 0.20, m),
+            }
+            sig = inspect.signature(llm_provider.extract_notes)
+            accepts_bookmarks = "bookmarks" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            if accepts_bookmarks:
+                extract_kwargs["bookmarks"] = latest_meeting.bookmarks
+            notes = await llm_provider.extract_notes(**extract_kwargs)  # type: ignore[arg-type]
             if notes is not None:
                 meeting.llm_provider = llm_name
                 store.save_meeting(meeting)

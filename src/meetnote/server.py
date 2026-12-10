@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from meetnote.config import AppConfig, ConfigManager
 from meetnote.mcp_server import create_mcp_server
 from meetnote.models import (
+    AddBookmarkRequest,
+    ImportPathRequest,
     MeetingStatus,
     ProcessRequest,
     RenameSpeakerRequest,
@@ -67,9 +70,11 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        rec = svc.get_recording_status()
         return {
             "status": "ok",
-            "recording": svc.get_recording_status().is_recording,
+            "recording": rec.is_recording,
+            "paused": rec.is_paused,
             "mcp_http": mcp_http_app is not None,
         }
 
@@ -148,8 +153,43 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/recording/pause")
+    async def recording_pause() -> dict[str, Any]:
+        try:
+            return svc.pause_recording().model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/recording/resume")
+    async def recording_resume() -> dict[str, Any]:
+        try:
+            return svc.resume_recording().model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/recording/toggle-pause")
+    async def recording_toggle_pause() -> dict[str, Any]:
+        try:
+            return svc.toggle_pause().model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/recording/bookmark")
+    async def recording_bookmark(req: AddBookmarkRequest | None = None) -> dict[str, Any]:
+        try:
+            bm = svc.add_bookmark(
+                meeting_id=None,
+                label=req.label if req else "",
+                timestamp_seconds=req.timestamp_seconds if req else None,
+            )
+            return bm.model_dump(mode="json")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     # ------------------------------------------------------------------
-    # Meetings CRUD, Transcripts, Notes, Processing, Export, Audio
+    # Meetings CRUD, Import, Bookmarks, Transcripts, Notes, Processing, Export, Audio
     # ------------------------------------------------------------------
     @app.get("/api/meetings")
     async def list_meetings(
@@ -157,6 +197,56 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
         status: MeetingStatus | None = None,
     ) -> list[dict[str, Any]]:
         return [m.model_dump(mode="json") for m in svc.list_meetings(limit=limit, status=status)]
+
+    @app.post("/api/meetings/import")
+    async def import_meeting_upload(
+        file: UploadFile = File(...),
+        title: str | None = Form(default=None),
+        track: str = Form(default="system"),
+    ) -> dict[str, Any]:
+        orig_name = file.filename or "imported_audio"
+        suffix = Path(orig_name).suffix or ".bin"
+        derived_title = (title or "").strip() or Path(orig_name).stem.replace("_", " ").replace("-", " ").strip()
+        try:
+            with tempfile.TemporaryDirectory(prefix="meetnote_import_") as tmp_dir:
+                tmp_path = Path(tmp_dir) / f"upload{suffix}"
+                with tmp_path.open("wb") as out:
+                    while True:
+                        chunk = await file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                meeting = await asyncio.to_thread(
+                    svc.import_audio,
+                    tmp_path,
+                    title=derived_title or None,
+                    track=track,
+                )
+            return meeting.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await file.close()
+
+    @app.post("/api/meetings/import-path")
+    async def import_meeting_path(req: ImportPathRequest) -> dict[str, Any]:
+        try:
+            meeting = await asyncio.to_thread(
+                svc.import_audio,
+                Path(req.file_path),
+                title=req.title,
+                track=req.track,
+                tags=req.tags,
+            )
+            return meeting.model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/meetings/{meeting_id}")
     async def get_meeting(meeting_id: str) -> dict[str, Any]:
@@ -214,6 +304,26 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     async def rename_speaker(meeting_id: str, req: RenameSpeakerRequest) -> dict[str, Any]:
         try:
             return svc.rename_speaker(meeting_id, req).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/meetings/{meeting_id}/bookmarks")
+    async def add_meeting_bookmark(meeting_id: str, req: AddBookmarkRequest) -> dict[str, Any]:
+        try:
+            bm = svc.add_bookmark(
+                meeting_id=meeting_id,
+                label=req.label,
+                timestamp_seconds=req.timestamp_seconds,
+            )
+            return bm.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/meetings/{meeting_id}/bookmarks/{bookmark_id}")
+    async def delete_meeting_bookmark(meeting_id: str, bookmark_id: str) -> dict[str, Any]:
+        try:
+            meeting = svc.delete_bookmark(meeting_id, bookmark_id)
+            return {"deleted": True, "meeting": meeting.model_dump(mode="json")}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from meetnote.config import AppConfig, resolve_secret
-from meetnote.models import MeetingNotes, TranscriptSegment, utc_now
+from meetnote.models import Bookmark, MeetingNotes, TranscriptSegment, utc_now
 from meetnote.providers.base import LLMProvider, ProgressCallback
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,17 @@ def format_transcript_for_llm(segments: list[TranscriptSegment]) -> str:
     )
 
 
+def format_bookmarks_for_llm(bookmarks: list[Bookmark] | None) -> str:
+    if not bookmarks:
+        return ""
+    ordered = sorted(bookmarks, key=lambda b: b.timestamp_seconds)
+    lines = []
+    for bm in ordered:
+        lbl = bm.label.strip() if bm.label and bm.label.strip() else "Important moment"
+        lines.append(f"- [{bm.timestamp_formatted}] {lbl}")
+    return "\n".join(lines)
+
+
 def chunk_transcript_segments(
     segments: list[TranscriptSegment],
     max_chars: int = 14000,
@@ -103,11 +114,19 @@ def build_extraction_prompt(
     *,
     extra_instructions: str | None = None,
     chunk_info: str | None = None,
+    bookmarks: list[Bookmark] | None = None,
 ) -> str:
     chunk_line = f"\nNote: {chunk_info}\n" if chunk_info else ""
+    bm_text = format_bookmarks_for_llm(bookmarks)
+    bookmarks_block = (
+        f"\nUser-Bookmarked Key Moments (PAY SPECIAL ATTENTION to what was discussed, decided, "
+        f"or assigned around these exact timestamps):\n{bm_text}\n"
+        if bm_text
+        else ""
+    )
     extra = f"\nAdditional user instructions:\n{extra_instructions}\n" if extra_instructions else ""
     return (
-        f"Meeting Title: {meeting_title}{chunk_line}{extra}\n"
+        f"Meeting Title: {meeting_title}{chunk_line}{bookmarks_block}{extra}\n"
         f"Return valid JSON strictly matching this schema:\n{NOTES_JSON_SCHEMA_HINT}\n\n"
         f"Timestamped Transcript:\n{transcript_text}"
     )
@@ -179,6 +198,7 @@ class NoneLLMProvider(LLMProvider):
         config: AppConfig,
         model_override: str | None = None,
         extra_instructions: str | None = None,
+        bookmarks: list[Bookmark] | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> MeetingNotes | None:
         return None
@@ -205,6 +225,7 @@ class _ChunkedTextLLMProvider(LLMProvider):
         config: AppConfig,
         model_override: str | None = None,
         extra_instructions: str | None = None,
+        bookmarks: list[Bookmark] | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> MeetingNotes | None:
         if not segments:
@@ -231,6 +252,7 @@ class _ChunkedTextLLMProvider(LLMProvider):
                 format_transcript_for_llm(chunk),
                 extra_instructions=extra_instructions,
                 chunk_info=chunk_info,
+                bookmarks=bookmarks,
             )
             raw_text, used_label = await self._complete(
                 SYSTEM_PROMPT,
@@ -395,6 +417,7 @@ class MCPToolLLMProvider(LLMProvider):
         config: AppConfig,
         model_override: str | None = None,
         extra_instructions: str | None = None,
+        bookmarks: list[Bookmark] | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> MeetingNotes | None:
         avail, reason = self.is_available(config)
@@ -408,7 +431,10 @@ class MCPToolLLMProvider(LLMProvider):
         tool_name = model_override or config.llm.mcp_tool_name
         transcript_text = format_transcript_for_llm(segments)
         prompt = build_extraction_prompt(
-            meeting_title, transcript_text, extra_instructions=extra_instructions
+            meeting_title,
+            transcript_text,
+            extra_instructions=extra_instructions,
+            bookmarks=bookmarks,
         )
 
         # Build tool arguments by substituting template placeholders or using sensible defaults

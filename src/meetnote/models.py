@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
+import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -108,6 +109,17 @@ class MeetingNotes(BaseModel):
     generated_at: datetime = Field(default_factory=utc_now)
 
 
+class Bookmark(BaseModel):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
+    timestamp_seconds: float
+    label: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def timestamp_formatted(self) -> str:
+        return format_timestamp(self.timestamp_seconds)
+
+
 class AudioFiles(BaseModel):
     mic_path: str | None = None
     system_path: str | None = None
@@ -134,12 +146,20 @@ class Meeting(BaseModel):
     action_item_count: int = 0
     error_message: str | None = None
     tags: list[str] = Field(default_factory=list)
+    bookmarks: list[Bookmark] = Field(default_factory=list)
 
 
 class MeetingDetail(BaseModel):
     meeting: Meeting
     transcript: list[TranscriptSegment] = Field(default_factory=list)
     notes: MeetingNotes | None = None
+    bookmarks: list[Bookmark] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_bookmarks(self) -> "MeetingDetail":
+        if not self.bookmarks and self.meeting.bookmarks:
+            self.bookmarks = list(self.meeting.bookmarks)
+        return self
 
 
 class AudioDevice(BaseModel):
@@ -152,6 +172,7 @@ class AudioDevice(BaseModel):
 
 class RecordingStatus(BaseModel):
     is_recording: bool = False
+    is_paused: bool = False
     meeting_id: str | None = None
     title: str | None = None
     started_at: datetime | None = None
@@ -216,6 +237,18 @@ class RenameSpeakerRequest(BaseModel):
 class UpdateMeetingRequest(BaseModel):
     title: str | None = None
     tags: list[str] | None = None
+
+
+class AddBookmarkRequest(BaseModel):
+    label: str = ""
+    timestamp_seconds: float | None = None
+
+
+class ImportPathRequest(BaseModel):
+    file_path: str
+    title: str | None = None
+    track: str = "system"
+    tags: list[str] = Field(default_factory=list)
 
 
 class ProviderInfo(BaseModel):

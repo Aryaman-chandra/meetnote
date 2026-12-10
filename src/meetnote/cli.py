@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from pathlib import Path
 from typing import Any
 
 from meetnote.config import ConfigManager
@@ -104,6 +105,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_toggle.add_argument("-t", "--title", help="Title if starting a new recording")
     p_toggle.add_argument("--process", action="store_true", help="Auto-process when stopping")
     p_toggle.add_argument("--transcribe-only", action="store_true", help="Skip LLM when auto-processing")
+
+    sub.add_parser("pause", help="Pause the active recording")
+    sub.add_parser("resume", help="Resume a paused recording")
+
+    p_mark = sub.add_parser("mark", help="Bookmark the current moment in an active recording (or a past meeting)")
+    p_mark.add_argument("label", nargs="*", help="Optional label describing the bookmarked moment")
+    p_mark.add_argument("-m", "--meeting", dest="meeting_id", help="Target meeting ID (or 'latest') instead of active recording")
+    p_mark.add_argument("--at", type=float, dest="timestamp_seconds", help="Explicit timestamp in seconds")
+
+    p_import = sub.add_parser("import", help="Import an external audio/video file (.mp3, .m4a, .wav, .mp4, etc.)")
+    p_import.add_argument("file", help="Path to audio or video file to import")
+    p_import.add_argument("-t", "--title", help="Optional meeting title")
+    p_import.add_argument("--track", choices=["system", "mic"], default="system", help="Assign imported audio to 'system' (Remote) or 'mic' (Me)")
+    p_import.add_argument("--process", action="store_true", help="Automatically process after importing")
+    p_import.add_argument("--transcribe-only", action="store_true", help="Transcribe after importing (skip LLM)")
 
     p_status = sub.add_parser("status", help="Show current recording status")
     p_status.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -303,6 +319,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Recording saved: {m['title']} (id={m['id']}, duration={dur})")
             return 0
 
+        if args.command == "pause":
+            if not _daemon_is_up(base_url):
+                print("Not recording (daemon is not running).", file=sys.stderr)
+                return 1
+            res = _http_json(f"{base_url}/api/recording/pause", method="POST", timeout=15.0)
+            elapsed = format_timestamp(float(res.get("elapsed_seconds", 0)))
+            print(f"Recording paused [{elapsed}]: {res.get('title')} (id={res.get('meeting_id')})")
+            return 0
+
+        if args.command == "resume":
+            if not _daemon_is_up(base_url):
+                print("Not recording (daemon is not running).", file=sys.stderr)
+                return 1
+            res = _http_json(f"{base_url}/api/recording/resume", method="POST", timeout=15.0)
+            elapsed = format_timestamp(float(res.get("elapsed_seconds", 0)))
+            print(f"Recording resumed [{elapsed}]: {res.get('title')} (id={res.get('meeting_id')})")
+            return 0
+
         if args.command == "status":
             det: dict[str, Any] = {"state": "IDLE", "provider": None}
             if _daemon_is_up(base_url):
@@ -312,10 +346,17 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
             else:
-                st = {"is_recording": False, "elapsed_seconds": 0.0}
+                st = {"is_recording": False, "is_paused": False, "elapsed_seconds": 0.0}
 
             if args.waybar:
-                if st.get("is_recording"):
+                if st.get("is_recording") and st.get("is_paused"):
+                    elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
+                    out = {
+                        "text": f"⏸ PAUSED {elapsed}",
+                        "tooltip": f"MeetNote paused: {st.get('title', '')} (`meetnote resume` to continue)",
+                        "class": "paused",
+                    }
+                elif st.get("is_recording"):
                     elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
                     out = {
                         "text": f"● REC {elapsed}",
@@ -338,7 +379,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"recording": st, "detector": det}, indent=2))
                 return 0
 
-            if st.get("is_recording"):
+            if st.get("is_recording") and st.get("is_paused"):
+                elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
+                print(f"PAUSED [{elapsed}] {st.get('title')} (id={st.get('meeting_id')})")
+            elif st.get("is_recording"):
                 elapsed = format_timestamp(float(st.get("elapsed_seconds", 0)))
                 print(f"RECORDING [{elapsed}] {st.get('title')} (id={st.get('meeting_id')})")
             elif det.get("state") == "IN_MEETING":
@@ -422,6 +466,98 @@ def main(argv: list[str] | None = None) -> int:
 
         # Commands that work identically via daemon (if running) OR direct MeetNoteService
         daemon_up = _daemon_is_up(base_url)
+
+        if args.command == "mark":
+            label_text = " ".join(args.label).strip() if args.label else ""
+            payload: dict[str, Any] = {"label": label_text}
+            if args.timestamp_seconds is not None:
+                payload["timestamp_seconds"] = args.timestamp_seconds
+
+            if args.meeting_id:
+                mid = _resolve_meeting_id(args.meeting_id, base_url, daemon_up)
+                if daemon_up:
+                    bm = _http_json(
+                        f"{base_url}/api/meetings/{mid}/bookmarks",
+                        method="POST",
+                        payload=payload,
+                    )
+                else:
+                    from meetnote.service import MeetNoteService
+
+                    bm = (
+                        MeetNoteService(cfg_mgr)
+                        .add_bookmark(
+                            meeting_id=mid,
+                            label=label_text,
+                            timestamp_seconds=args.timestamp_seconds,
+                        )
+                        .model_dump(mode="json")
+                    )
+            else:
+                if not daemon_up:
+                    print("Not recording (daemon is not running). Pass --meeting ID to bookmark a saved meeting.", file=sys.stderr)
+                    return 1
+                bm = _http_json(
+                    f"{base_url}/api/recording/bookmark",
+                    method="POST",
+                    payload=payload,
+                )
+            ts_str = format_timestamp(float(bm.get("timestamp_seconds", 0)))
+            lbl = bm.get("label") or ""
+            suffix = f": {lbl}" if lbl else ""
+            print(f"Bookmark added [{ts_str}]{suffix} (id={bm['id']})")
+            return 0
+
+        if args.command == "import":
+            src_path = Path(args.file).expanduser().resolve()
+            if not src_path.exists() or not src_path.is_file():
+                print(f"File not found: {args.file}", file=sys.stderr)
+                return 1
+            if daemon_up:
+                m = _http_json(
+                    f"{base_url}/api/meetings/import-path",
+                    method="POST",
+                    payload={
+                        "file_path": str(src_path),
+                        "title": args.title,
+                        "track": args.track,
+                    },
+                    timeout=300.0,
+                )
+                mid = str(m["id"])
+                dur = format_timestamp(float(m.get("duration_seconds", 0)))
+                print(f"Imported meeting: {m['title']} (id={mid}, duration={dur})")
+                if args.process or args.transcribe_only:
+                    req = ProcessRequest(skip_llm=args.transcribe_only)
+                    res = _http_json(
+                        f"{base_url}/api/meetings/{mid}/process?sync=true",
+                        method="POST",
+                        payload=req.model_dump(mode="json"),
+                        timeout=3600.0,
+                    )
+                    pm = res["meeting"]
+                    print(
+                        f"Processed {mid}: status={pm['status']}, "
+                        f"segments={pm['segment_count']}, decisions={pm['decision_count']}, "
+                        f"actions={pm['action_item_count']}"
+                    )
+            else:
+                from meetnote.service import MeetNoteService
+
+                svc = MeetNoteService(cfg_mgr)
+                meeting = svc.import_audio(src_path, title=args.title, track=args.track)
+                dur = format_timestamp(meeting.duration_seconds)
+                print(f"Imported meeting: {meeting.title} (id={meeting.id}, duration={dur})")
+                if args.process or args.transcribe_only:
+                    req = ProcessRequest(skip_llm=args.transcribe_only)
+                    detail = asyncio.run(svc.process_meeting(meeting.id, req))
+                    pm = detail.meeting
+                    print(
+                        f"Processed {meeting.id}: status={pm.status.value}, "
+                        f"segments={pm.segment_count}, decisions={pm.decision_count}, "
+                        f"actions={pm.action_item_count}"
+                    )
+            return 0
 
         if args.command == "devices":
             if daemon_up:

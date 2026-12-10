@@ -12,6 +12,7 @@ from pathlib import Path
 
 from meetnote.models import (
     AudioFiles,
+    Bookmark,
     Meeting,
     MeetingDetail,
     MeetingNotes,
@@ -22,6 +23,18 @@ from meetnote.models import (
     format_timestamp,
     utc_now,
 )
+
+
+def _render_bookmarks_section(bookmarks: list[Bookmark]) -> list[str]:
+    if not bookmarks:
+        return []
+    ordered = sorted(bookmarks, key=lambda b: b.timestamp_seconds)
+    lines = ["## Bookmarks", ""]
+    for bm in ordered:
+        lbl = bm.label.strip() if bm.label and bm.label.strip() else "Bookmarked moment"
+        lines.append(f"- **[{bm.timestamp_formatted}]** {lbl}")
+    lines.append("")
+    return lines
 
 
 def slugify(text: str, max_len: int = 40) -> str:
@@ -38,9 +51,10 @@ def render_transcript_markdown(meeting: Meeting, segments: list[TranscriptSegmen
         f"- **Duration:** {format_timestamp(meeting.duration_seconds)}",
         f"- **Segments:** {len(segments)}",
         "",
-        "---",
-        "",
     ]
+    if meeting.bookmarks:
+        lines.extend(_render_bookmarks_section(meeting.bookmarks))
+    lines.extend(["---", ""])
     for seg in segments:
         lines.append(
             f"**[{seg.start_formatted} - {seg.end_formatted}] {seg.speaker}:** {seg.text}"
@@ -64,6 +78,9 @@ def render_notes_markdown(meeting: Meeting, notes: MeetingNotes) -> str:
     if notes.raw_markdown and not (
         notes.overview or notes.topics or notes.decisions or notes.action_items or notes.open_questions
     ):
+        if meeting.bookmarks:
+            bm_block = "\n".join(_render_bookmarks_section(meeting.bookmarks)).strip()
+            return f"{notes.raw_markdown.rstrip()}\n\n{bm_block}\n"
         return notes.raw_markdown
 
     lines = [
@@ -78,6 +95,9 @@ def render_notes_markdown(meeting: Meeting, notes: MeetingNotes) -> str:
 
     if notes.overview:
         lines.extend(["## Overview", "", notes.overview.strip(), ""])
+
+    if meeting.bookmarks:
+        lines.extend(_render_bookmarks_section(meeting.bookmarks))
 
     if notes.decisions:
         lines.extend(["## Decisions Made", ""])
@@ -234,16 +254,42 @@ class MeetingStore:
                     meta_json,
                 ),
             )
-            # Keep title indexed
+            # Keep title and bookmarks indexed
             conn.execute(
-                "DELETE FROM search_index WHERE meeting_id = ? AND match_type = 'title'",
+                "DELETE FROM search_index WHERE meeting_id = ? AND match_type IN ('title', 'bookmark')",
                 (meeting.id,),
             )
             conn.execute(
                 "INSERT INTO search_index (meeting_id, match_type, timestamp, speaker, content) VALUES (?, 'title', '', '', ?)",
                 (meeting.id, meeting.title),
             )
+            if meeting.bookmarks:
+                conn.executemany(
+                    "INSERT INTO search_index (meeting_id, match_type, timestamp, speaker, content) VALUES (?, 'bookmark', ?, '', ?)",
+                    [
+                        (meeting.id, bm.timestamp_formatted, bm.label)
+                        for bm in meeting.bookmarks
+                        if bm.label and bm.label.strip()
+                    ],
+                )
         return meeting
+
+    def refresh_markdown_artifacts(self, meeting_id: str) -> None:
+        """Re-render transcript.md and notes.md on disk if their JSON sources exist."""
+        meeting = self.get_meeting(meeting_id)
+        if not meeting:
+            return
+        meeting_dir = Path(meeting.directory)
+        if (meeting_dir / "transcript.json").exists():
+            segments = self.get_transcript(meeting_id)
+            (meeting_dir / "transcript.md").write_text(
+                render_transcript_markdown(meeting, segments), encoding="utf-8"
+            )
+        notes = self.get_notes(meeting_id)
+        if notes is not None:
+            (meeting_dir / "notes.md").write_text(
+                render_notes_markdown(meeting, notes), encoding="utf-8"
+            )
 
     def get_meeting(self, meeting_id: str) -> Meeting | None:
         with self._connect() as conn:
@@ -395,6 +441,7 @@ class MeetingStore:
             meeting=meeting,
             transcript=self.get_transcript(meeting_id),
             notes=self.get_notes(meeting_id),
+            bookmarks=list(meeting.bookmarks),
         )
 
     def rename_speaker(self, meeting_id: str, old_label: str, new_label: str) -> MeetingDetail:
@@ -422,7 +469,13 @@ class MeetingStore:
                     item.owner = new_label
             self.save_notes(meeting_id, notes)
 
-        return MeetingDetail(meeting=self.get_meeting(meeting_id) or meeting, transcript=updated, notes=notes)
+        final_meeting = self.get_meeting(meeting_id) or meeting
+        return MeetingDetail(
+            meeting=final_meeting,
+            transcript=updated,
+            notes=notes,
+            bookmarks=list(final_meeting.bookmarks),
+        )
 
     def search(self, query: str, limit: int = 30) -> list[SearchResult]:
         cleaned = query.strip()

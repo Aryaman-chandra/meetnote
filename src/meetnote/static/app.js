@@ -5,7 +5,7 @@ const state = {
   providers: [],
   devices: [],
   meetings: [],
-  recording: { is_recording: false, elapsed_seconds: 0 },
+  recording: { is_recording: false, is_paused: false, elapsed_seconds: 0 },
   detector: { state: "IDLE", provider: null, prompt_pending: false },
   recordingTimerHandle: null,
   selectedId: null,
@@ -122,6 +122,8 @@ async function respondToMeetingPrompt(action) {
 function renderRecordingStatus(rec) {
   state.recording = rec;
   const btn = $("recToggleBtn");
+  const pauseBtn = $("recPauseBtn");
+  const markBtn = $("recMarkBtn");
   const ind = $("recIndicator");
   clearInterval(state.recordingTimerHandle);
 
@@ -129,16 +131,91 @@ function renderRecordingStatus(rec) {
     btn.textContent = "■ Stop Recording";
     btn.classList.add("recording");
     ind.classList.remove("hidden");
+    pauseBtn.classList.remove("hidden");
+    markBtn.classList.remove("hidden");
+
     let elapsed = rec.elapsed_seconds || 0;
-    $("recTimer").textContent = fmtTime(elapsed);
-    state.recordingTimerHandle = setInterval(() => {
-      elapsed += 1;
+    if (rec.is_paused) {
+      ind.classList.add("paused");
+      pauseBtn.textContent = "▶ Resume";
+      $("recTimer").textContent = `PAUSED ${fmtTime(elapsed)}`;
+    } else {
+      ind.classList.remove("paused");
+      pauseBtn.textContent = "⏸ Pause";
       $("recTimer").textContent = fmtTime(elapsed);
-    }, 1000);
+      state.recordingTimerHandle = setInterval(() => {
+        elapsed += 1;
+        $("recTimer").textContent = fmtTime(elapsed);
+      }, 1000);
+    }
   } else {
     btn.textContent = "● Start Recording";
     btn.classList.remove("recording");
     ind.classList.add("hidden");
+    ind.classList.remove("paused");
+    pauseBtn.classList.add("hidden");
+    markBtn.classList.add("hidden");
+  }
+}
+
+async function togglePauseRecording() {
+  const btn = $("recPauseBtn");
+  btn.disabled = true;
+  try {
+    const rec = await api("/api/recording/toggle-pause", { method: "POST" });
+    renderRecordingStatus(rec);
+    toast(rec.is_paused ? `Recording paused at ${fmtTime(rec.elapsed_seconds)}` : "Recording resumed");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function addLiveBookmark() {
+  const label = prompt("Bookmark label (optional — press Enter for quick mark):", "");
+  if (label === null) return;
+  try {
+    const bm = await api("/api/recording/bookmark", {
+      method: "POST",
+      body: JSON.stringify({ label: label.trim() }),
+    });
+    const suffix = bm.label ? `: ${bm.label}` : "";
+    toast(`★ Bookmark added [${fmtTime(bm.timestamp_seconds)}]${suffix}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function importAudioFile(file) {
+  if (!file) return;
+  const btn = $("importAudioBtn");
+  btn.disabled = true;
+  toast(`Importing "${file.name}"...`);
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/meetings/import", {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const body = await res.json();
+        detail = body.detail || JSON.stringify(body);
+      } catch {}
+      throw new Error(detail);
+    }
+    const meeting = await res.json();
+    toast(`Imported: ${meeting.title}`);
+    await loadMeetings();
+    await selectMeeting(meeting.id);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    $("importFileInput").value = "";
   }
 }
 
@@ -265,9 +342,75 @@ function renderMeetingDetail() {
   `;
 
   loadAudioTrack(state.activeTrack);
+  renderBookmarks(meeting);
   renderProgress(progress);
   renderNotes(meeting, transcript, notes);
   renderTranscript(transcript);
+}
+
+function renderBookmarks(meeting) {
+  const list = $("bookmarksList");
+  const bookmarks = [...(meeting.bookmarks || [])].sort(
+    (a, b) => (a.timestamp_seconds || 0) - (b.timestamp_seconds || 0)
+  );
+  if (!bookmarks.length) {
+    list.innerHTML = `<span class="muted" style="font-size:12px">No bookmarks yet</span>`;
+    return;
+  }
+  list.innerHTML = bookmarks
+    .map((bm) => {
+      const ts = fmtTime(bm.timestamp_seconds);
+      const lbl = bm.label ? esc(bm.label) : "Marked moment";
+      return `
+        <span class="bookmark-pill">
+          <button class="bookmark-seek" data-seek="${bm.timestamp_seconds}" title="Jump to ${ts}">
+            <span class="bookmark-ts">[${ts}]</span>
+            <span>${lbl}</span>
+          </button>
+          <button class="bookmark-del" data-bm-id="${esc(bm.id)}" title="Delete bookmark">×</button>
+        </span>
+      `;
+    })
+    .join("");
+
+  list.querySelectorAll(".bookmark-seek").forEach((btn) => {
+    btn.addEventListener("click", () => seekAudio(parseFloat(btn.dataset.seek)));
+  });
+  list.querySelectorAll(".bookmark-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.selectedId) return;
+      try {
+        await api(`/api/meetings/${state.selectedId}/bookmarks/${btn.dataset.bmId}`, {
+          method: "DELETE",
+        });
+        state.detail = await api(`/api/meetings/${state.selectedId}`);
+        renderMeetingDetail();
+        toast("Bookmark removed");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+}
+
+async function addMeetingBookmarkFromBar() {
+  if (!state.selectedId) return;
+  const input = $("bookmarkLabelInput");
+  const label = input.value.trim();
+  const audio = $("audioPlayer");
+  const ts = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  try {
+    const bm = await api(`/api/meetings/${state.selectedId}/bookmarks`, {
+      method: "POST",
+      body: JSON.stringify({ label, timestamp_seconds: ts }),
+    });
+    input.value = "";
+    state.detail = await api(`/api/meetings/${state.selectedId}`);
+    renderBookmarks(state.detail.meeting);
+    toast(`★ Bookmark added at ${fmtTime(bm.timestamp_seconds)}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 function renderProgress(prog) {
@@ -717,6 +860,17 @@ function connectEvents() {
       toast(`${data.provider} ended — recording saved automatically`);
     }
   });
+  es.addEventListener("bookmark_added", async (e) => {
+    const { meeting_id, bookmark } = JSON.parse(e.data);
+    if (meeting_id === state.selectedId) {
+      state.detail = await api(`/api/meetings/${meeting_id}`);
+      renderBookmarks(state.detail.meeting);
+    }
+    if (bookmark) {
+      const lbl = bookmark.label ? `: ${bookmark.label}` : "";
+      toast(`★ Bookmarked [${fmtTime(bookmark.timestamp_seconds)}]${lbl}`);
+    }
+  });
   es.addEventListener("meeting_updated", async (e) => {
     const m = JSON.parse(e.data);
     await loadMeetings();
@@ -757,6 +911,17 @@ function connectEvents() {
 /* ---------- Wire UI Events ---------- */
 function initEvents() {
   $("recToggleBtn").addEventListener("click", toggleRecording);
+  $("recPauseBtn").addEventListener("click", togglePauseRecording);
+  $("recMarkBtn").addEventListener("click", addLiveBookmark);
+  $("importAudioBtn").addEventListener("click", () => $("importFileInput").click());
+  $("importFileInput").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) importAudioFile(file);
+  });
+  $("addBookmarkBtn").addEventListener("click", addMeetingBookmarkFromBar);
+  $("bookmarkLabelInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addMeetingBookmarkFromBar();
+  });
   $("promptConfirmBtn").addEventListener("click", () => respondToMeetingPrompt("confirm"));
   $("promptDismissBtn").addEventListener("click", () => respondToMeetingPrompt("dismiss"));
   $("endStopBtn").addEventListener("click", () => respondToMeetingPrompt("confirm_stop"));

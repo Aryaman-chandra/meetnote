@@ -71,9 +71,15 @@ meetnote providers
 # Toggle recording ON/OFF (auto-starts background daemon + OS notification)
 meetnote toggle
 
-# Or explicitly start/stop
+# Or explicitly start / pause / resume / stop
 meetnote start --title "Backend Architecture Sync"
+meetnote mark "Decided on SQLite FTS5"   # Bookmark key moment mid-meeting
+meetnote pause
+meetnote resume
 meetnote stop
+
+# Import an external audio or video recording (.mp3, .m4a, .wav, .mp4, etc.)
+meetnote import ./interview.m4a --title "Customer Interview" --transcribe-only
 
 # Check status (or Waybar JSON on Linux)
 meetnote status
@@ -121,7 +127,7 @@ MeetNote exposes an **MCP Server** over both:
 ```
 
 ### Available MCP Capabilities
-- **Tools:** `get_recording_status`, `get_meeting_detection_status`, `start_recording`, `stop_recording`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
+- **Tools:** `get_recording_status`, `get_meeting_detection_status`, `start_recording`, `stop_recording`, `pause_recording`, `resume_recording`, `add_bookmark`, `list_bookmarks`, `import_audio`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
 - **Resources:** `meetnote://meetings`, `meetnote://meetings/{id}/transcript`, `meetnote://meetings/{id}/notes`
 - **Prompts:** `analyze_meeting(meeting_id)`, `audit_decisions(meeting_id)`
 
