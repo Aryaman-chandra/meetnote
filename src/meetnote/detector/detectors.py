@@ -21,6 +21,12 @@ from meetnote.detector.sockets import (
     read_active_udp_sockets,
     resolve_linux_inodes_to_pids,
 )
+from meetnote.detector.windows_telemetry import (
+    WindowsActiveDeviceUsage,
+    classify_windows_active_usage,
+    list_windows_visible_titles,
+    read_windows_active_device_usages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,3 +328,43 @@ class MediaSessionFallbackDetector(Detector):
                 )
             )
         return signals
+
+
+class WindowsCapabilityDetector(Detector):
+    """
+    Windows 10/11 native deterministic detector backed by HKCU CapabilityAccessManager ConsentStore.
+
+    Windows AudioSrv sets `LastUsedTimeStop = 0` in real time while a conferencing app or browser
+    holds an open microphone/camera handle (even while muted in the call UI), and writes a non-zero
+    stop timestamp the instant the user leaves the call. Zero admin rights, <1ms per poll.
+    """
+
+    name = "windows_capability"
+    tier = SignalTier.NATIVE_INVARIANT
+
+    def __init__(
+        self,
+        usage_reader: Callable[[], list[WindowsActiveDeviceUsage]] | None = None,
+        title_reader: Callable[[], list[str]] | None = None,
+    ) -> None:
+        self._usage_reader = usage_reader or read_windows_active_device_usages
+        self._title_reader = title_reader or list_windows_visible_titles
+
+    def detect(self, *, excluded_pids: set[int] | None = None) -> list[MeetingSignal]:
+        usages = self._usage_reader()
+        if not usages:
+            return []
+
+        # Only fetch window titles if a browser is holding the mic/camera (to label Meet vs Teams vs Zoom)
+        has_browser = any(u.app_stem in {"chrome", "msedge", "firefox", "brave", "vivaldi", "opera", "arc", "zen"} for u in usages)
+        titles = self._title_reader() if has_browser else []
+
+        classified = classify_windows_active_usage(usages, window_titles=titles)
+        return [
+            MeetingSignal(
+                provider=provider,
+                tier=self.tier,
+                reason=reason,
+            )
+            for provider, reason in classified
+        ]

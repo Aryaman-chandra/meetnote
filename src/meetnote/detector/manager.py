@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from datetime import datetime
@@ -18,6 +19,7 @@ from meetnote.detector.base import Detector, DetectorStatus, MeetingSignal, Pres
 from meetnote.detector.detectors import (
     MediaSessionFallbackDetector,
     NetworkCIDRDetector,
+    WindowsCapabilityDetector,
     ZoomProcessDetector,
 )
 from meetnote.detector.prompt import (
@@ -57,6 +59,8 @@ def build_default_detectors(cfg: DetectorConfig) -> list[Detector]:
         NetworkCIDRDetector(rules=tuple(rules)),
         ZoomProcessDetector(),
     ]
+    if sys.platform.startswith("win"):
+        detectors.append(WindowsCapabilityDetector())
     if cfg.enable_media_fallback:
         detectors.append(MediaSessionFallbackDetector())
     return detectors

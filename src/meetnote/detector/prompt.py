@@ -98,10 +98,15 @@ def _run_windows_prompt(provider: str, handle: ActivePromptHandle, timeout_sec: 
     safe_prov = provider.replace("'", "''")
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms; "
-        f"$r = [System.Windows.Forms.MessageBox]::Show("
+        "$owner = New-Object System.Windows.Forms.Form; "
+        "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+        "$owner.ShowInTaskbar = $false; $owner.WindowState = 'Minimized'; "
+        "$owner.Show(); $owner.Activate(); "
+        f"$r = [System.Windows.Forms.MessageBox]::Show($owner, "
         f"'{safe_prov} detected. Are you in a meeting? Start recording notes?', "
         "'MeetNote', [System.Windows.Forms.MessageBoxButtons]::YesNo, "
         "[System.Windows.Forms.MessageBoxIcon]::Question); "
+        "$owner.Dispose(); "
         "Write-Output $r"
     )
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -215,10 +220,15 @@ def _run_windows_stop_prompt(provider: str, handle: ActivePromptHandle, timeout_
     safe_prov = provider.replace("'", "''")
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms; "
-        f"$r = [System.Windows.Forms.MessageBox]::Show("
+        "$owner = New-Object System.Windows.Forms.Form; "
+        "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+        "$owner.ShowInTaskbar = $false; $owner.WindowState = 'Minimized'; "
+        "$owner.Show(); $owner.Activate(); "
+        f"$r = [System.Windows.Forms.MessageBox]::Show($owner, "
         f"'{safe_prov} has ended, but MeetNote is still recording. Stop and save?', "
         "'MeetNote', [System.Windows.Forms.MessageBoxButtons]::YesNo, "
         "[System.Windows.Forms.MessageBoxIcon]::Question); "
+        "$owner.Dispose(); "
         "Write-Output $r"
     )
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

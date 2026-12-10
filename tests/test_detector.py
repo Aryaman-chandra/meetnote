@@ -22,6 +22,7 @@ from meetnote.detector.base import (
 from meetnote.detector.detectors import (
     MediaSessionFallbackDetector,
     NetworkCIDRDetector,
+    WindowsCapabilityDetector,
     ZoomProcessDetector,
     parse_pactl_audio_clients,
 )
@@ -29,6 +30,10 @@ from meetnote.detector.manager import MeetingDetectorManager
 from meetnote.detector.prompt import ActivePromptHandle
 from meetnote.detector.sockets import parse_macos_lsof_udp, parse_proc_net_udp_text
 from meetnote.detector.state_machine import MeetingStateMachine
+from meetnote.detector.windows_telemetry import (
+    WindowsActiveDeviceUsage,
+    normalize_consent_key_to_stem,
+)
 from meetnote.mcp_server import create_mcp_server
 from meetnote.server import create_app
 from meetnote.service import MeetNoteService
@@ -372,3 +377,73 @@ async def test_detector_rest_api_and_mcp_tool(tmp_path: Path) -> None:
     res = await mcp.call_tool("get_meeting_detection_status", {})
     payload = json.loads(res.content[0].text)
     assert payload["state"] == "IDLE"
+
+
+def test_windows_capability_detector_browsers_native_and_self_exclusion() -> None:
+    assert (
+        normalize_consent_key_to_stem(
+            "C:#Program Files#Google#Chrome#Application#chrome.exe", is_packaged=False
+        )
+        == "chrome"
+    )
+    assert normalize_consent_key_to_stem("MSTeams_8wekyb3d8bbwe", is_packaged=True) == "msteams"
+
+    usages = [
+        # MeetNote's own python/ffmpeg must be ignored
+        WindowsActiveDeviceUsage(
+            capability="microphone",
+            raw_key="C:#Users#me#AppData#Roaming#uv#tools#meetnote#Scripts#python.exe",
+            app_stem="python",
+            is_packaged=False,
+            started_at_filetime=133000000000000000,
+        ),
+        # Local non-comm recorder (Audacity) must be ignored
+        WindowsActiveDeviceUsage(
+            capability="microphone",
+            raw_key="C:#Program Files#Audacity#audacity.exe",
+            app_stem="audacity",
+            is_packaged=False,
+            started_at_filetime=133000000000000000,
+        ),
+        # Active Google Meet in Chrome
+        WindowsActiveDeviceUsage(
+            capability="microphone",
+            raw_key="C:#Program Files#Google#Chrome#Application#chrome.exe",
+            app_stem="chrome",
+            is_packaged=False,
+            started_at_filetime=133000000000000000,
+        ),
+        # Active New Microsoft Teams (MSIX)
+        WindowsActiveDeviceUsage(
+            capability="microphone",
+            raw_key="MSTeams_8wekyb3d8bbwe",
+            app_stem="msteams",
+            is_packaged=True,
+            started_at_filetime=133000000000000000,
+        ),
+    ]
+    det = WindowsCapabilityDetector(
+        usage_reader=lambda: usages,
+        title_reader=lambda: ["Meet - abc-defg-hij - Google Chrome", "Notepad"],
+    )
+    sigs = det.detect()
+    providers = {s.provider for s in sigs}
+    assert providers == {"Google Meet", "Microsoft Teams"}
+    assert all(s.tier == SignalTier.NATIVE_INVARIANT for s in sigs)
+
+    # Unlisted browser platform (no known title keyword) -> falls back to "Meeting (Edge)"
+    det_unlisted = WindowsCapabilityDetector(
+        usage_reader=lambda: [
+            WindowsActiveDeviceUsage(
+                capability="microphone",
+                raw_key="C:#Program Files (x86)#Microsoft#Edge#Application#msedge.exe",
+                app_stem="msedge",
+                is_packaged=False,
+                started_at_filetime=133000000000000000,
+            )
+        ],
+        title_reader=lambda: ["Internal Company Portal - Microsoft Edge"],
+    )
+    sigs2 = det_unlisted.detect()
+    assert len(sigs2) == 1
+    assert sigs2[0].provider == "Meeting (Edge)"

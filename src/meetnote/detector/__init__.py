@@ -11,6 +11,7 @@ from meetnote.detector.base import (
 from meetnote.detector.detectors import (
     MediaSessionFallbackDetector,
     NetworkCIDRDetector,
+    WindowsCapabilityDetector,
     ZoomProcessDetector,
 )
 from meetnote.detector.manager import MeetingDetectorManager, build_default_detectors
@@ -32,6 +33,7 @@ __all__ = [
     "SignalTier",
     "StateTransition",
     "UDPSocketEntry",
+    "WindowsCapabilityDetector",
     "ZoomProcessDetector",
     "build_default_detectors",
 ]
