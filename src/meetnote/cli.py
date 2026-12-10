@@ -108,6 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("pause", help="Pause the active recording")
     sub.add_parser("resume", help="Resume a paused recording")
+    sub.add_parser("toggle-pause", help="Toggle pause/resume on the active recording (ideal for keybindings)")
 
     p_mark = sub.add_parser("mark", help="Bookmark the current moment in an active recording (or a past meeting)")
     p_mark.add_argument("label", nargs="*", help="Optional label describing the bookmarked moment")
@@ -335,6 +336,16 @@ def main(argv: list[str] | None = None) -> int:
             res = _http_json(f"{base_url}/api/recording/resume", method="POST", timeout=15.0)
             elapsed = format_timestamp(float(res.get("elapsed_seconds", 0)))
             print(f"Recording resumed [{elapsed}]: {res.get('title')} (id={res.get('meeting_id')})")
+            return 0
+
+        if args.command == "toggle-pause":
+            if not _daemon_is_up(base_url):
+                print("Not recording (daemon is not running).", file=sys.stderr)
+                return 1
+            res = _http_json(f"{base_url}/api/recording/toggle-pause", method="POST", timeout=15.0)
+            elapsed = format_timestamp(float(res.get("elapsed_seconds", 0)))
+            state_lbl = "paused" if res.get("is_paused") else "resumed"
+            print(f"Recording {state_lbl} [{elapsed}]: {res.get('title')} (id={res.get('meeting_id')})")
             return 0
 
         if args.command == "status":

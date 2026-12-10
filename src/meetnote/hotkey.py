@@ -40,6 +40,8 @@ def run_hotkey_listener(
     base_url = cfg.server_url
     toggle_key = toggle_shortcut or cfg.hotkey.toggle_recording
     ui_key = ui_shortcut or cfg.hotkey.open_ui
+    bookmark_key = cfg.hotkey.bookmark
+    pause_key = cfg.hotkey.toggle_pause
 
     _ensure_daemon_running(base_url, cfg.server.host, cfg.server.port)
 
@@ -60,14 +62,46 @@ def run_hotkey_listener(
         except Exception as exc:
             print(f"[MeetNote Hotkey] Failed to open UI: {exc}", file=sys.stderr, flush=True)
 
+    def on_bookmark() -> None:
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/api/recording/bookmark",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                print(f"[MeetNote Hotkey] Bookmark added at {data.get('timestamp_seconds', 0):.1f}s", flush=True)
+        except Exception as exc:
+            print(f"[MeetNote Hotkey] Bookmark failed: {exc}", file=sys.stderr, flush=True)
+
+    def on_toggle_pause() -> None:
+        try:
+            req = urllib.request.Request(f"{base_url}/api/recording/toggle-pause", method="POST")
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                lbl = "paused" if data.get("is_paused") else "resumed"
+                print(f"[MeetNote Hotkey] Recording {lbl}", flush=True)
+        except Exception as exc:
+            print(f"[MeetNote Hotkey] Pause toggle failed: {exc}", file=sys.stderr, flush=True)
+
     bindings = {toggle_key: on_toggle}
     if ui_key:
         bindings[ui_key] = on_open_ui
+    if bookmark_key:
+        bindings[bookmark_key] = on_bookmark
+    if pause_key:
+        bindings[pause_key] = on_toggle_pause
 
     print("MeetNote global hotkey listener active:", flush=True)
     print(f"  Toggle recording: {toggle_key}", flush=True)
     if ui_key:
         print(f"  Open Web GUI:     {ui_key}", flush=True)
+    if bookmark_key:
+        print(f"  Bookmark moment:  {bookmark_key}", flush=True)
+    if pause_key:
+        print(f"  Pause / resume:   {pause_key}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
 
     with keyboard.GlobalHotKeys(bindings) as listener:

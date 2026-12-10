@@ -94,6 +94,8 @@ class ProcessingConfig(BaseModel):
 class HotkeyConfig(BaseModel):
     toggle_recording: str = "<alt>+<shift>+r"
     open_ui: str = "<alt>+<shift>+m"
+    bookmark: str = "<alt>+<shift>+b"
+    toggle_pause: str = "<alt>+<shift>+p"
 
 
 class CustomDetectorRuleConfig(BaseModel):
