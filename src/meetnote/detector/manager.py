@@ -25,10 +25,10 @@ from meetnote.detector.prompt import (
     show_meeting_confirmation_popup,
     show_meeting_end_popup,
 )
-from meetnote.platform import get_platform_backend
 from meetnote.detector.rules import BUILTIN_NETWORK_RULES, NetworkRule, PortRange
 from meetnote.detector.state_machine import MeetingStateMachine
 from meetnote.models import utc_now
+from meetnote.platform import get_platform_backend
 
 logger = logging.getLogger(__name__)
 

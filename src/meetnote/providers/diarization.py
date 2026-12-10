@@ -130,7 +130,7 @@ class LightweightDiarizationProvider(DiarizationProvider):
         # Relabel sequentially in order of first appearance (Remote 1, Remote 2, ...)
         order_map: dict[int, int] = {}
         assigned: dict[int, str] = {}
-        for idx, raw_lbl in zip(valid_indices, labels):
+        for idx, raw_lbl in zip(valid_indices, labels, strict=False):
             lbl_int = int(raw_lbl)
             if lbl_int not in order_map:
                 order_map[lbl_int] = len(order_map) + 1

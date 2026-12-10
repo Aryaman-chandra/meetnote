@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -20,7 +19,6 @@ from meetnote.audio import (
 from meetnote.config import AppConfig, ConfigManager
 from meetnote.detector.base import DetectorStatus
 from meetnote.detector.manager import MeetingDetectorManager
-from meetnote.platform import get_platform_backend
 from meetnote.models import (
     AudioDevice,
     Bookmark,
@@ -42,6 +40,7 @@ from meetnote.models import (
     utc_now,
 )
 from meetnote.pipeline import run_processing_pipeline
+from meetnote.platform import get_platform_backend
 from meetnote.providers import ProviderHub
 from meetnote.storage import (
     MeetingStore,

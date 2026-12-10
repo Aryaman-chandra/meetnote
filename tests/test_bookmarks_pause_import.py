@@ -22,7 +22,6 @@ from meetnote.models import (
     MeetingNotes,
     MeetingStatus,
     ProcessRequest,
-    SaveNotesRequest,
     StartRecordingRequest,
     TranscriptSegment,
 )

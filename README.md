@@ -158,6 +158,8 @@ MeetNote includes a 100% local, zero-screen-scraping, near-0% CPU meeting detect
 ### Hyprland (`~/.config/hypr/hyprland.conf` or `keybinding.lua`)
 ```ini
 bind = ALT SHIFT, R, exec, meetnote toggle
+bind = ALT SHIFT, P, exec, meetnote toggle-pause
+bind = ALT SHIFT, B, exec, meetnote mark
 bind = ALT SHIFT, M, exec, meetnote ui
 ```
 
@@ -189,3 +191,23 @@ systemctl --user enable --now meetnote.service
 | **STT** | `faster-whisper`, `whisper-cpp`, `openai-compatible` | `faster-whisper` (`base.en`, `int8`, Silero VAD) decodes 16 kHz PCM directly without PyAV and unloads RAM after transcription. |
 | **Diarization** | `none`, `lightweight`, `pyannote` | Dual-track already separates `"Me"` vs `"Remote"`. Enable `lightweight` (CPU spectral clustering) or `pyannote` to split `"Remote 1"`, `"Remote 2"`, etc. |
 | **LLM** | `none`, `ollama`, `openai-compatible`, `anthropic`, `mcp-tool` | Default is `none` (MCP Agent workflow). Switch to `ollama`, `openai-compatible`, `anthropic`, or `mcp-tool` anytime. |
+
+---
+
+## Development & Cutting Releases
+
+See [AGENTS.md](AGENTS.md) for the full architecture map, hard invariants, extension recipes, and AI-agent dev guide.
+
+```bash
+uv sync --extra dev
+uv run ruff check .
+uv run pytest -v
+```
+
+### Publishing a Release for Windows / macOS / Linux Testers
+Push a semver tag to trigger `.github/workflows/release.yml` (runs 3-OS CI on Linux, macOS, and Windows, builds `.whl`/`.tar.gz`, attaches `scripts/install.sh` + `scripts/install.ps1`, and creates the GitHub Release):
+```bash
+git tag v0.2.0-beta.1
+git push origin v0.2.0-beta.1
+```
+*(Tags containing `-alpha`, `-beta`, or `-rc` are automatically marked as GitHub Pre-releases.)*

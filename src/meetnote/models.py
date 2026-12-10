@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from enum import Enum
-from typing import Any
 import uuid
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def format_timestamp(seconds: float) -> str:
@@ -33,7 +33,7 @@ def format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
 
 
-class MeetingStatus(str, Enum):
+class MeetingStatus(StrEnum):
     RECORDING = "recording"
     RECORDED = "recorded"
     PROCESSING = "processing"
@@ -156,7 +156,7 @@ class MeetingDetail(BaseModel):
     bookmarks: list[Bookmark] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _sync_bookmarks(self) -> "MeetingDetail":
+    def _sync_bookmarks(self) -> MeetingDetail:
         if not self.bookmarks and self.meeting.bookmarks:
             self.bookmarks = list(self.meeting.bookmarks)
         return self

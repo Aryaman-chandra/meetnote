@@ -277,11 +277,7 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
             )
             if format.lower() == "json":
                 return json.dumps(raw_segments, indent=2)
-            lines = [
-                f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['speaker']}: {s['text']}"
-                for s in raw_segments
-            ]
-            # Prefer formatted MM:SS via model validation
+            # Format MM:SS via model validation
             from meetnote.models import TranscriptSegment
 
             segs = [TranscriptSegment.model_validate(s) for s in raw_segments]

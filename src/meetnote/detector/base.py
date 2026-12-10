@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 
 from pydantic import BaseModel, Field
@@ -12,12 +12,12 @@ from pydantic import BaseModel, Field
 from meetnote.models import utc_now
 
 
-class PresenceState(str, Enum):
+class PresenceState(StrEnum):
     IDLE = "IDLE"
     IN_MEETING = "IN_MEETING"
 
 
-class SignalTier(str, Enum):
+class SignalTier(StrEnum):
     NETWORK_CIDR = "network_cidr"          # Tier 1: dedicated media-relay CIDR + UDP port
     NATIVE_INVARIANT = "native_invariant"  # Tier 2: native app invariant (Zoom CptHost, Teams WS)
     MEDIA_FALLBACK = "media_fallback"      # Tier 3: unlisted platform fallback (duplex mic + media/UDP)
