@@ -74,7 +74,7 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if echo "$TAG" | grep -qE '-(alpha|beta|rc)'; then
+          if echo "$TAG" | grep -qE -e '-(alpha|beta|rc)'; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
@@ -135,21 +135,11 @@ jobs:
           EOF
 
       - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          PRERELEASE_FLAG=""
-          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/* --clobber
-          else
-            gh release create "$TAG" \
-              release_assets/* \
-              --title "MeetNote ${TAG}" \
-              --notes-file release_notes.md \
-              --generate-notes \
-              $PRERELEASE_FLAG
-          fi
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MeetNote ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: release_assets/*
+          generate_release_notes: true
