@@ -477,15 +477,25 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     if mcp_http_app is not None:
         app.mount("/mcp", mcp_http_app)
 
-    # Serve Web GUI static assets
+    # Serve Web GUI static assets (revalidated so UI updates never serve stale cached JS/CSS)
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.middleware("http")
+    async def _no_stale_static_cache(request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         idx = STATIC_DIR / "index.html"
         if idx.exists():
-            return HTMLResponse(idx.read_text(encoding="utf-8"))
+            return HTMLResponse(
+                idx.read_text(encoding="utf-8"),
+                headers={"Cache-Control": "no-cache"},
+            )
         return HTMLResponse("<h1>MeetNote Daemon Running</h1><p>API available at /api/health</p>")
 
     return app
