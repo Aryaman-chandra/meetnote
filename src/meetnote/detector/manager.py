@@ -22,6 +22,7 @@ from meetnote.detector.detectors import (
     WindowsCapabilityDetector,
     ZoomProcessDetector,
 )
+from meetnote.detector.events import OSEventWatcher, create_os_event_watcher
 from meetnote.detector.prompt import (
     ActivePromptHandle,
     show_meeting_confirmation_popup,
@@ -121,6 +122,9 @@ class MeetingDetectorManager:
         self._recording_source: str | None = None  # "manual" | "detector_confirmed" | "detector_auto"
         self._active_prompt: ActivePromptHandle | None = None
         self._task: asyncio.Task[None] | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._loop_ref: asyncio.AbstractEventLoop | None = None
+        self._os_watcher: OSEventWatcher | None = None
 
     def update_config(self, config: DetectorConfig) -> None:
         with self._lock:
@@ -379,9 +383,31 @@ class MeetingDetectorManager:
         return self.status()
 
     # ------------------------------------------------------------------
-    # Background asyncio loop inside MeetNote daemon
+    # Event-driven + adaptive polling background loop inside MeetNote daemon
     # ------------------------------------------------------------------
+    def _next_poll_delay(self) -> float:
+        """
+        Adaptive interval:
+        - Fast poll (`poll_interval_seconds`, e.g. 2.0-2.5s) while IN_MEETING or debouncing a candidate signal
+        - Relaxed poll (`idle_poll_interval_seconds`, e.g. 6.0s) while cleanly IDLE (OS push events still wake instantly)
+        """
+        with self._lock:
+            active_delay = max(0.5, float(self.config.poll_interval_seconds))
+            idle_delay = max(active_delay, float(self.config.idle_poll_interval_seconds))
+            if self._sm.state == PresenceState.IN_MEETING or self._sm.has_pending_transition:
+                return active_delay
+            return idle_delay
+
+    def trigger_immediate_poll(self, reason: str = "os_event") -> None:
+        """Wake the background detector loop immediately (thread-safe, called by OS event watchers)."""
+        loop = self._loop_ref
+        ev = self._wake_event
+        if loop is not None and ev is not None and not loop.is_closed():
+            logger.debug("Detector wakeup triggered by %s", reason)
+            loop.call_soon_threadsafe(ev.set)
+
     async def _loop(self) -> None:
+        assert self._wake_event is not None
         while True:
             try:
                 if self.config.enabled:
@@ -390,17 +416,34 @@ class MeetingDetectorManager:
                 raise
             except Exception as exc:
                 logger.debug("Detector loop tick error: %s", exc)
-            await asyncio.sleep(max(0.5, float(self.config.poll_interval_seconds)))
+
+            delay = self._next_poll_delay()
+            self._wake_event.clear()
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
+                # Brief coalesce window (150ms) so bursty stream-open events settle into 1 poll
+                await asyncio.sleep(0.15)
+            except TimeoutError:
+                pass
 
     def start_background(self) -> None:
         if self._task is not None and not self._task.done():
             return
         loop = asyncio.get_running_loop()
+        self._loop_ref = loop
+        self._wake_event = asyncio.Event()
+        if self.config.event_driven and self._os_watcher is None:
+            watcher = create_os_event_watcher(self.trigger_immediate_poll)
+            if watcher.start():
+                self._os_watcher = watcher
         self._task = loop.create_task(self._loop(), name="meetnote-detector-loop")
 
     async def stop_background(self) -> None:
         with self._lock:
             self._cancel_prompt_locked()
+        if self._os_watcher is not None:
+            self._os_watcher.stop()
+            self._os_watcher = None
         if self._task is not None:
             self._task.cancel()
             try:
@@ -408,3 +451,5 @@ class MeetingDetectorManager:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        self._wake_event = None
+        self._loop_ref = None

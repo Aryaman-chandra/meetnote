@@ -336,3 +336,24 @@ def test_rest_api_matches_core_service(service: MeetNoteService) -> None:
     r_ui = client.get("/")
     assert r_ui.status_code == 200
     assert "MeetNote" in r_ui.text
+
+
+def test_archive_wav_to_opus_and_stt_optimization_defaults(tmp_path: Path) -> None:
+    import shutil
+
+    from meetnote.audio import archive_wav_to_opus
+
+    cfg = AppConfig()
+    assert cfg.stt.isolate_subprocess is True
+    assert cfg.stt.low_priority is True
+    assert cfg.detector.event_driven is True
+    assert cfg.detector.idle_poll_interval_seconds >= cfg.detector.poll_interval_seconds
+
+    if shutil.which("ffmpeg"):
+        wav = tmp_path / "mic.wav"
+        _write_dummy_wav(wav, duration_sec=0.5)
+        archived = archive_wav_to_opus(wav)
+        assert archived is not None
+        assert archived.exists()
+        assert archived.suffix == ".opus"
+        assert not wav.exists()

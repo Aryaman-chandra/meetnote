@@ -138,6 +138,17 @@ BUILTIN_NETWORK_RULES: tuple[NetworkRule, ...] = (
         ),
         ports=(PortRange(3478, 3478), PortRange(22466, 22466)),
     ),
+    # Cisco Webex dedicated media relays (UDP 9000 & 5004)
+    NetworkRule(
+        provider="Webex",
+        cidrs=_nets(
+            "170.72.0.0/16",
+            "64.68.96.0/19",
+            "173.243.0.0/20",
+            "207.182.160.0/19",
+        ),
+        ports=(PortRange(9000, 9000), PortRange(5004, 5004)),
+    ),
     # Discord native / Electron voice clients (connected voice UDP ephemeral ports 50000-65535)
     NetworkRule(
         provider="Discord",

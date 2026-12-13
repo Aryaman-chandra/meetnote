@@ -384,11 +384,21 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     @app.get("/api/events")
     async def events() -> StreamingResponse:
         async def event_stream():
+            gen = svc.subscribe_events()
             try:
-                async for event in svc.subscribe_events():
-                    yield f"event: {event['type']}\ndata: {json.dumps(event['data'])}\n\n"
+                while True:
+                    try:
+                        event = await asyncio.wait_for(gen.__anext__(), timeout=30.0)
+                        yield f"event: {event['type']}\ndata: {json.dumps(event['data'])}\n\n"
+                    except TimeoutError:
+                        # Periodic SSE keepalive prevents idle client reconnect churn
+                        yield ": keepalive\n\n"
+                    except StopAsyncIteration:
+                        return
             except asyncio.CancelledError:
                 return
+            finally:
+                await gen.aclose()
 
         return StreamingResponse(
             event_stream(),

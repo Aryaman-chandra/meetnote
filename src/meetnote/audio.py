@@ -276,6 +276,39 @@ def build_mixed_audio(
     return None
 
 
+def archive_wav_to_opus(wav_path: Path, bitrate: str = "48k") -> Path | None:
+    """
+    Compress a raw 16 kHz WAV track (~115 MB/hr) into Opus (~11 MB/hr, ~90% smaller)
+    and remove the original WAV once the Opus file is verified non-empty.
+    """
+    if not wav_path.exists() or wav_path.suffix.lower() != ".wav" or not shutil.which("ffmpeg"):
+        return None
+    opus_path = wav_path.with_suffix(".opus")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(wav_path),
+        "-c:a",
+        "libopus",
+        "-b:a",
+        bitrate,
+        str(opus_path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False, creationflags=flags)
+        if res.returncode == 0 and opus_path.exists() and opus_path.stat().st_size > 200:
+            wav_path.unlink(missing_ok=True)
+            return opus_path
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Failed to archive %s to opus: %s", wav_path, exc)
+    return None
+
+
 @dataclass
 class _ActiveRecording:
     meeting_id: str

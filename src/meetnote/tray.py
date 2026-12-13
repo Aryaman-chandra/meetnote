@@ -16,6 +16,7 @@ import json
 import logging
 import sys
 import threading
+import time
 import urllib.request
 import webbrowser
 from dataclasses import dataclass
@@ -230,19 +231,23 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True, debu
     stop_event = threading.Event()
     icon_cache = {s: render_tray_icon(s) for s in ("idle", "in_meeting", "recording", "paused")}
 
+    def apply_recording_payload(rec: dict[str, Any]) -> None:
+        snap.is_recording = bool(rec.get("is_recording", False))
+        snap.is_paused = bool(rec.get("is_paused", False))
+        snap.elapsed_seconds = float(rec.get("elapsed_seconds", 0.0))
+        snap.title = rec.get("title")
+
+    def apply_detector_payload(det: dict[str, Any]) -> None:
+        snap.in_meeting = det.get("state") == "IN_MEETING"
+        snap.meeting_provider = det.get("provider")
+
     def refresh_snapshot() -> None:
         try:
-            rec = _api_call(base_url, "/api/recording/status", timeout=3.0)
-            snap.is_recording = bool(rec.get("is_recording", False))
-            snap.is_paused = bool(rec.get("is_paused", False))
-            snap.elapsed_seconds = float(rec.get("elapsed_seconds", 0.0))
-            snap.title = rec.get("title")
+            apply_recording_payload(_api_call(base_url, "/api/recording/status", timeout=3.0))
         except Exception as exc:
             logger.debug("Tray recording status poll error: %s", exc)
         try:
-            det = _api_call(base_url, "/api/detector/status", timeout=3.0)
-            snap.in_meeting = det.get("state") == "IN_MEETING"
-            snap.meeting_provider = det.get("provider")
+            apply_detector_payload(_api_call(base_url, "/api/detector/status", timeout=3.0))
         except Exception as exc:
             logger.debug("Tray detector status poll error: %s", exc)
 
@@ -310,14 +315,58 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True, debu
         except Exception as exc:
             logger.warning("Tray icon sync failed: %s", exc)
 
-    def poller(icon: Any) -> None:
+    def sse_listener(icon: Any) -> None:
+        """Subscribe to /api/events SSE stream for instant 0-poll icon & menu updates."""
+        backoff = 1.0
         while not stop_event.is_set():
-            prev = (snap.visual_state, int(snap.elapsed_seconds // 5), snap.meeting_provider)
-            refresh_snapshot()
-            curr = (snap.visual_state, int(snap.elapsed_seconds // 5), snap.meeting_provider)
-            if curr != prev:
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/api/events",
+                    headers={"Accept": "text/event-stream"},
+                )
+                with urllib.request.urlopen(req, timeout=65.0) as resp:
+                    backoff = 1.0
+                    event_name = ""
+                    for raw_line in resp:
+                        if stop_event.is_set():
+                            break
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if line.startswith("event:"):
+                            event_name = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_str = line[5:].strip()
+                            try:
+                                payload = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if event_name == "recording_status":
+                                apply_recording_payload(payload)
+                                sync_icon(icon)
+                            elif event_name == "detector_status":
+                                apply_detector_payload(payload)
+                                sync_icon(icon)
+                            elif event_name == "meeting_prompt":
+                                snap.in_meeting = True
+                                snap.meeting_provider = payload.get("provider")
+                                sync_icon(icon)
+            except Exception as exc:
+                logger.debug("Tray SSE stream disconnected (%s); reconnecting in %.1fs", exc, backoff)
+                refresh_snapshot()
                 sync_icon(icon)
-            stop_event.wait(2.0)
+                stop_event.wait(backoff)
+                backoff = min(15.0, backoff * 2.0)
+
+    def local_timer_ticker(icon: Any) -> None:
+        """Tick displayed elapsed time locally while recording without polling the daemon."""
+        last_tick = time.monotonic()
+        while not stop_event.is_set():
+            stop_event.wait(5.0)
+            now_m = time.monotonic()
+            dt = now_m - last_tick
+            last_tick = now_m
+            if snap.is_recording and not snap.is_paused:
+                snap.elapsed_seconds += dt
+                sync_icon(icon)
 
     refresh_snapshot()
     tray = pystray.Icon(
@@ -330,6 +379,7 @@ def run_tray_app(*, open_browser: bool = True, enable_hotkeys: bool = True, debu
     def _setup(icon: Any) -> None:
         icon.visible = True
         logger.info("Tray icon visible=%s (state=%s)", icon.visible, snap.visual_state)
-        threading.Thread(target=poller, args=(icon,), daemon=True, name="meetnote-tray-poller").start()
+        threading.Thread(target=sse_listener, args=(icon,), daemon=True, name="meetnote-tray-sse").start()
+        threading.Thread(target=local_timer_ticker, args=(icon,), daemon=True, name="meetnote-tray-ticker").start()
 
     tray.run(setup=_setup)

@@ -16,7 +16,22 @@ logger = logging.getLogger(__name__)
 
 _CONSENT_BASE = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
 
-_SELF_PROCESS_STEMS = {"python", "pythonw", "meetnote", "ffmpeg", "uv", "pwsh", "powershell"}
+_SELF_PROCESS_STEMS = {
+    "python",
+    "pythonw",
+    "meetnote",
+    "ffmpeg",
+    "uv",
+    "pwsh",
+    "powershell",
+    "audacity",
+    "obs",
+    "obs64",
+    "davinci",
+    "premiere",
+    "soundrecorder",
+    "voicerecorder",
+}
 
 # Direct native conferencing app stems -> canonical platform label
 _NATIVE_APP_PROVIDERS: tuple[tuple[str, str], ...] = (
@@ -102,15 +117,22 @@ def classify_windows_active_usage(
 ) -> list[tuple[str, str]]:
     """
     Turn active Windows ConsentStore mic/webcam entries into deterministic `(provider, reason)` pairs.
-    Strictly filters out MeetNote's own processes and non-communication local apps.
+    - Tier 2: Known native conferencing apps & browsers holding mic/camera handles.
+    - Tier 3 General-Case Heuristic: ANY unknown non-excluded Win32/MSIX app simultaneously
+      holding BOTH microphone AND webcam handles (catches niche/custom desktop meeting apps
+      while ignoring local audio-only tools like Audacity or video-only camera previews).
     """
     results: list[tuple[str, str]] = []
     seen_providers: set[str] = set()
     lower_titles = [t.lower() for t in (window_titles or []) if t]
+    caps_by_stem: dict[str, set[str]] = {}
+    for u in usages:
+        if u.app_stem:
+            caps_by_stem.setdefault(u.app_stem, set()).add(u.capability)
 
     for u in usages:
         stem = u.app_stem
-        if not stem or stem in _SELF_PROCESS_STEMS or any(s == stem for s in _SELF_PROCESS_STEMS):
+        if not stem or stem in _SELF_PROCESS_STEMS or any(s in stem for s in _SELF_PROCESS_STEMS):
             continue
 
         # 1. Native conferencing app (Teams, Zoom, Slack, Discord, Webex, WhatsApp...)
@@ -148,6 +170,19 @@ def classify_windows_active_usage(
                     (
                         provider,
                         f"Active Windows {u.capability} session in {browser_label}",
+                    )
+                )
+            continue
+
+        # 3. General-case heuristic: unlisted app holding BOTH mic + webcam simultaneously
+        if caps_by_stem.get(stem, set()) >= {"microphone", "webcam"}:
+            provider = f"Meeting ({stem})"
+            if provider not in seen_providers:
+                seen_providers.add(provider)
+                results.append(
+                    (
+                        provider,
+                        f"Active Windows microphone + webcam call in unlisted app '{stem}'",
                     )
                 )
     return results

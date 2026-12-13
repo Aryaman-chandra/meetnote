@@ -10,7 +10,7 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from meetnote.audio import repair_wav_header, send_notification
+from meetnote.audio import archive_wav_to_opus, repair_wav_header, send_notification
 from meetnote.config import AppConfig
 from meetnote.models import (
     MeetingDetail,
@@ -190,6 +190,15 @@ async def run_processing_pipeline(
 
             meeting.stt_provider = stt_name
             meeting.diarization_provider = diar_name
+            if config.audio.archive_wav_after_transcription:
+                if mic_path and mic_path.exists() and mic_path.suffix.lower() == ".wav":
+                    archived_mic = await asyncio.to_thread(archive_wav_to_opus, mic_path)
+                    if archived_mic:
+                        meeting.audio.mic_path = str(archived_mic)
+                if sys_path and sys_path.exists() and sys_path.suffix.lower() == ".wav":
+                    archived_sys = await asyncio.to_thread(archive_wav_to_opus, sys_path)
+                    if archived_sys:
+                        meeting.audio.system_path = str(archived_sys)
             store.save_meeting(meeting)
             segments = store.save_transcript(meeting_id, segments)
 

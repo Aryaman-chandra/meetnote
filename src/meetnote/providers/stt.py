@@ -8,6 +8,7 @@ import json
 import logging
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -68,15 +69,157 @@ def _load_audio_16k_float32(audio_path: Path):
     return str(audio_path)
 
 
+def _transcribe_faster_whisper_in_process(
+    audio_path: Path,
+    *,
+    track: str,
+    speaker: str,
+    config: AppConfig,
+    model_override: str | None = None,
+    language_override: str | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> list[TranscriptSegment]:
+    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+    stt_cfg = config.stt
+    model_name = model_override or stt_cfg.model
+    language = language_override if language_override is not None else stt_cfg.language
+
+    if on_progress:
+        on_progress(0.05, f"Loading faster-whisper model '{model_name}'...")
+
+    # Try local cache first if local_files_only is enabled (avoids HF Hub network metadata round-trip)
+    model = WhisperModel(
+        model_name,
+        device=stt_cfg.device,
+        compute_type=stt_cfg.compute_type,
+        cpu_threads=stt_cfg.cpu_threads,
+        local_files_only=stt_cfg.local_files_only,
+    )
+    try:
+        audio_input = _load_audio_16k_float32(audio_path)
+        segments_iter, info = model.transcribe(
+            audio_input,
+            language=language or None,
+            vad_filter=stt_cfg.vad_filter,
+            vad_parameters={"min_silence_duration_ms": 400},
+            word_timestamps=True,
+            beam_size=5,
+        )
+        total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 0.1)
+        results: list[TranscriptSegment] = []
+        for seg in segments_iter:
+            text = seg.text.strip()
+            if not text:
+                continue
+            words = [
+                WordTimestamp(
+                    start=round(float(w.start), 3),
+                    end=round(float(w.end), 3),
+                    word=w.word,
+                    probability=round(float(w.probability), 3) if w.probability is not None else None,
+                )
+                for w in (seg.words or [])
+            ]
+            results.append(
+                TranscriptSegment(
+                    start=round(float(seg.start), 3),
+                    end=round(float(seg.end), 3),
+                    speaker=speaker,
+                    track=track,
+                    text=text,
+                    confidence=round(float(seg.avg_logprob), 3)
+                    if getattr(seg, "avg_logprob", None) is not None
+                    else None,
+                    words=words,
+                )
+            )
+            if on_progress:
+                frac = min(0.99, float(seg.end) / total_dur)
+                on_progress(frac, f"Transcribing {track} ({int(frac * 100)}%)...")
+        return results
+    finally:
+        del model
+        gc.collect()
+
+
 class FasterWhisperSTTProvider(STTProvider):
     name = "faster-whisper"
-    description = "Local CTranslate2 Whisper (int8 CPU / CUDA, Silero VAD). Fast & private."
+    description = "Local CTranslate2 Whisper (int8 CPU / CUDA, Silero VAD, isolated low-priority worker). Fast & private."
     requires_api_key = False
 
     def is_available(self, config: AppConfig) -> tuple[bool, str | None]:
         if importlib.util.find_spec("faster_whisper") is None:
             return False, "Install optional extra: `uv sync --extra local-stt`"
         return True, None
+
+    def _transcribe_isolated(
+        self,
+        audio_path: Path,
+        *,
+        track: str,
+        speaker: str,
+        config: AppConfig,
+        model_override: str | None = None,
+        language_override: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> list[TranscriptSegment]:
+        with tempfile.TemporaryDirectory(prefix="meetnote_stt_worker_") as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            out_file = Path(tmp) / "segments.json"
+            cfg_file.write_text(config.model_dump_json(), encoding="utf-8")
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "meetnote.providers.stt_worker",
+                "--audio",
+                str(audio_path),
+                "--track",
+                track,
+                "--speaker",
+                speaker,
+                "--config-json",
+                str(cfg_file),
+                "--output-json",
+                str(out_file),
+                "--language-override",
+                "__UNSET__" if language_override is None else language_override,
+            ]
+            if model_override:
+                cmd.extend(["--model-override", model_override])
+            if config.stt.low_priority:
+                cmd.append("--low-priority")
+
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=flags,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if ev.get("type") == "progress" and on_progress:
+                        on_progress(float(ev.get("progress", 0.0)), str(ev.get("message", "")))
+                except json.JSONDecodeError:
+                    pass
+
+            stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"Isolated faster-whisper worker failed (exit {rc}): {stderr_text}")
+            if not out_file.exists():
+                raise RuntimeError("Isolated faster-whisper worker did not write segments output")
+
+            raw = json.loads(out_file.read_text(encoding="utf-8"))
+            return [TranscriptSegment.model_validate(item) for item in raw]
 
     def transcribe(
         self,
@@ -93,67 +236,26 @@ class FasterWhisperSTTProvider(STTProvider):
         if not avail:
             raise RuntimeError(f"faster-whisper unavailable: {reason}")
 
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-
-        stt_cfg = config.stt
-        model_name = model_override or stt_cfg.model
-        language = language_override if language_override is not None else stt_cfg.language
-
-        if on_progress:
-            on_progress(0.05, f"Loading faster-whisper model '{model_name}'...")
-
-        model = WhisperModel(
-            model_name,
-            device=stt_cfg.device,
-            compute_type=stt_cfg.compute_type,
-            cpu_threads=stt_cfg.cpu_threads,
-        )
-        try:
-            audio_input = _load_audio_16k_float32(audio_path)
-            segments_iter, info = model.transcribe(
-                audio_input,
-                language=language or None,
-                vad_filter=stt_cfg.vad_filter,
-                vad_parameters={"min_silence_duration_ms": 400},
-                word_timestamps=True,
-                beam_size=5,
+        if config.stt.isolate_subprocess:
+            return self._transcribe_isolated(
+                audio_path,
+                track=track,
+                speaker=speaker,
+                config=config,
+                model_override=model_override,
+                language_override=language_override,
+                on_progress=on_progress,
             )
-            total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 0.1)
-            results: list[TranscriptSegment] = []
-            for seg in segments_iter:
-                text = seg.text.strip()
-                if not text:
-                    continue
-                words = [
-                    WordTimestamp(
-                        start=round(float(w.start), 3),
-                        end=round(float(w.end), 3),
-                        word=w.word,
-                        probability=round(float(w.probability), 3) if w.probability is not None else None,
-                    )
-                    for w in (seg.words or [])
-                ]
-                results.append(
-                    TranscriptSegment(
-                        start=round(float(seg.start), 3),
-                        end=round(float(seg.end), 3),
-                        speaker=speaker,
-                        track=track,
-                        text=text,
-                        confidence=round(float(seg.avg_logprob), 3)
-                        if getattr(seg, "avg_logprob", None) is not None
-                        else None,
-                        words=words,
-                    )
-                )
-                if on_progress:
-                    frac = min(0.99, float(seg.end) / total_dur)
-                    on_progress(frac, f"Transcribing {track} ({int(frac * 100)}%)...")
-            return results
-        finally:
-            # Release model memory immediately so idle RAM stays low
-            del model
-            gc.collect()
+
+        return _transcribe_faster_whisper_in_process(
+            audio_path,
+            track=track,
+            speaker=speaker,
+            config=config,
+            model_override=model_override,
+            language_override=language_override,
+            on_progress=on_progress,
+        )
 
 
 class WhisperCppSTTProvider(STTProvider):

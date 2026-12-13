@@ -35,6 +35,7 @@ class AudioConfig(BaseModel):
     sample_rate: int = 16000
     channels: int = 1
     generate_mixed_opus: bool = True
+    archive_wav_after_transcription: bool = False  # Compress raw mic/system WAVs (~230 MB/hr) to Opus (~22 MB/hr) after STT
     notify: bool = True               # Desktop notifications via notify-send
     bleed_dedup: bool = True          # Suppress near-identical duplicate text echoed between mic & speaker
     user_speaker_label: str = "Me"
@@ -49,6 +50,9 @@ class STTConfig(BaseModel):
     compute_type: str = "int8"        # int8 is fastest & lightest on CPU
     cpu_threads: int = 4
     vad_filter: bool = True
+    isolate_subprocess: bool = True   # Run local faster-whisper in short-lived worker so OS reclaims 100% RAM
+    low_priority: bool = True         # Lower worker CPU priority (nice / BELOW_NORMAL) to avoid UI/call stutter
+    local_files_only: bool = False    # Strict zero-network offline mode once model is cached
     # whisper.cpp options
     whisper_cpp_bin: str = "whisper-cli"
     whisper_cpp_model_path: str = ""
@@ -114,13 +118,15 @@ class CustomDetectorRuleConfig(BaseModel):
 class DetectorConfig(BaseModel):
     enabled: bool = True
     mode: str = "prompt"  # prompt | auto_record | passive | off
-    poll_interval_seconds: float = 2.5
+    poll_interval_seconds: float = 2.5         # Active/candidate poll interval (tightens when signal or event fires)
+    idle_poll_interval_seconds: float = 6.0    # Relaxed idle poll interval (OS push events still wake in <50ms)
+    event_driven: bool = True                  # Use OS push events (Linux pactl subscribe / Windows RegNotifyChangeKeyValue)
     enter_debounce_seconds: float = 5.0
     exit_debounce_seconds: float = 10.0
     prompt_timeout_seconds: int = 25
     on_meeting_end: str = "auto_stop"      # auto_stop | prompt | notify | ignore (manual recordings always prompt instead of force-stop)
     auto_stop_on_meeting_end: bool = True  # Legacy alias; honored alongside on_meeting_end
-    enable_media_fallback: bool = True     # Tier 3 full-duplex fallback for unlisted meeting platforms
+    enable_media_fallback: bool = True     # Tier 3 general-case heuristics for unlisted & listen-only meeting platforms
     custom_rules: list[CustomDetectorRuleConfig] = Field(default_factory=list)
 
 

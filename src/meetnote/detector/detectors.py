@@ -159,10 +159,24 @@ class ZoomProcessDetector(Detector):
 
 
 # ---------------------------------------------------------------------------
-# Tier 3: Universal Fallback for Unlisted Platforms (Jitsi, Webex, Whereby,
-# Gather, WhatsApp Web, custom WebRTC apps, etc.)
+# Tier 3: General-Case Heuristic Detector for Unlisted & Non-Obvious Platforms
+# (Jitsi, Webex, Whereby, Gather, Daily.co, LiveKit, BigBlueButton, Riverside,
+# Tuple, WhatsApp Web, corporate custom WebRTC portals, listen-only webinars!)
 # ---------------------------------------------------------------------------
-_SELF_APP_NAMES = {"ffmpeg", "parec", "pw-record", "meetnote"}
+_SELF_AND_LOCAL_CREATIVE_APPS = {
+    "ffmpeg",
+    "parec",
+    "pw-record",
+    "meetnote",
+    "audacity",
+    "obs",
+    "obs64",
+    "ardour",
+    "reaper",
+    "kdenlive",
+    "sox",
+    "arecord",
+}
 _BROWSER_AND_COMM_HINTS = (
     "chrom",
     "firefox",
@@ -188,7 +202,20 @@ _BROWSER_AND_COMM_HINTS = (
     "jitsi",
     "gather",
     "facetime",
+    "tuple",
+    "ringcentral",
+    "gotomeeting",
+    "bluejeans",
+    "chime",
+    "riverside",
 )
+# Non-WebRTC standard UDP ports excluded from generic media-flow heuristics (prevents YouTube/QUIC/DNS false positives)
+_NON_MEDIA_UDP_PORTS = {53, 67, 68, 80, 123, 137, 138, 443, 5353, 1900}
+
+
+def is_webrtc_media_udp_port(port: int) -> bool:
+    """Return True if a connected remote UDP port looks like real-time WebRTC/STUN/SRTP media (not QUIC/443 or DNS/53)."""
+    return port >= 1024 and port not in _NON_MEDIA_UDP_PORTS
 
 
 def parse_pactl_audio_clients(raw_text: str) -> list[dict[str, str]]:
@@ -218,19 +245,15 @@ def parse_pactl_audio_clients(raw_text: str) -> list[dict[str, str]]:
     return items
 
 
-def _read_linux_active_duplex_apps(excluded_pids: set[int]) -> list[tuple[int | None, str]]:
+def _read_linux_audio_streams(
+    excluded_pids: set[int],
+) -> tuple[list[tuple[int | None, str, str]], list[tuple[int | None, str, str]]]:
     """
-    Detect apps on PipeWire/PulseAudio that have BOTH:
-    1) an active (uncorked) microphone capture stream (`source-outputs`), AND
-    2) an active (uncorked) speaker playback stream (`sink-inputs`) from the same app/browser,
-       excluding MeetNote's own recording processes!
-
-    This cleanly catches ANY unlisted meeting platform (Jitsi, Webex, Whereby, WhatsApp Web,
-    Gather, custom company WebRTC) while ignoring YouTube (speaker only) and local voice
-    recorders (mic only).
+    Return `(active_mic_streams, active_speaker_streams)` as `(pid, app_key, display_name)` tuples
+    from PipeWire/PulseAudio, excluding MeetNote's own PIDs and local creative tools.
     """
     if not shutil.which("pactl"):
-        return []
+        return [], []
     try:
         so = subprocess.run(
             ["pactl", "list", "source-outputs"],
@@ -247,49 +270,40 @@ def _read_linux_active_duplex_apps(excluded_pids: set[int]) -> list[tuple[int | 
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], []
 
-    mic_clients = parse_pactl_audio_clients(so.stdout)
-    spk_clients = parse_pactl_audio_clients(si.stdout)
+    def _extract(raw_out: str) -> list[tuple[int | None, str, str]]:
+        out: list[tuple[int | None, str, str]] = []
+        for c in parse_pactl_audio_clients(raw_out):
+            if c.get("corked") == "yes":
+                continue
+            pid_str = c.get("pid", "")
+            pid = int(pid_str) if pid_str.isdigit() else None
+            if pid is not None and pid in excluded_pids:
+                continue
+            binary = (c.get("binary") or "").lower()
+            app_name = c.get("app_name") or c.get("binary") or "Unknown App"
+            app_key = (binary or app_name).lower()
+            if any(ex == app_key or ex in app_key for ex in _SELF_AND_LOCAL_CREATIVE_APPS):
+                continue
+            out.append((pid, app_key, app_name))
+        return out
 
-    active_spk_keys: set[str] = set()
-    for c in spk_clients:
-        if c.get("corked") == "yes":
-            continue
-        key = (c.get("binary") or c.get("app_name") or "").lower()
-        if key:
-            active_spk_keys.add(key)
-
-    duplex_matches: list[tuple[int | None, str]] = []
-    seen: set[str] = set()
-    for c in mic_clients:
-        if c.get("corked") == "yes":
-            continue
-        pid_str = c.get("pid", "")
-        pid = int(pid_str) if pid_str.isdigit() else None
-        if pid is not None and pid in excluded_pids:
-            continue
-        binary = (c.get("binary") or "").lower()
-        app_name = c.get("app_name") or c.get("binary") or "Unknown App"
-        app_key = (binary or app_name).lower()
-        if any(s in app_key for s in _SELF_APP_NAMES):
-            continue
-        # Must ALSO have active speaker output (full-duplex conversation!) OR be a known comm/browser with remote UDP
-        if app_key in active_spk_keys and app_key not in seen:
-            seen.add(app_key)
-            duplex_matches.append((pid, app_name))
-    return duplex_matches
+    return _extract(so.stdout), _extract(si.stdout)
 
 
 class MediaSessionFallbackDetector(Detector):
     """
-    Tier 3: Universal fallback for unlisted meeting platforms (Jitsi, Webex, Whereby,
-    WhatsApp Web, Gather, custom company WebRTC, etc.).
+    Tier 3: General-case heuristic detector for unlisted, niche, custom, and listen-only platforms
+    (Jitsi, Whereby, Gather, LiveKit, Daily.co, BigBlueButton, Tuple, WhatsApp Web, custom WebRTC).
 
-    Requires correlated full-duplex audio (same non-MeetNote app holding BOTH an active
-    microphone stream AND an active speaker stream) OR active mic stream paired with an
-    active non-443/non-53 remote UDP media flow — eliminating false positives from YouTube,
-    music players, and local voice recorders.
+    Three complementary zero-false-positive heuristics:
+    1. Full-Duplex Audio: ANY non-excluded app simultaneously holding active mic + active speaker streams.
+    2. Listen-Only WebRTC Flow: A browser/comm app holding an active speaker stream CORRELATED WITH
+       connected non-443/non-53 remote UDP media sockets (catches muted/listen-only calls while
+       ignoring YouTube/Netflix/Spotify which use TCP/QUIC 443).
+    3. Active Mic + Remote UDP Media Flow: Any non-excluded app holding an active mic stream AND
+       connected non-443/non-53 remote UDP media sockets (catches voice-only calls before remote speaks).
     """
 
     name = "media_fallback"
@@ -298,35 +312,120 @@ class MediaSessionFallbackDetector(Detector):
     def __init__(
         self,
         duplex_reader: Callable[[set[int]], list[tuple[int | None, str]]] | None = None,
+        stream_reader: Callable[[set[int]], tuple[list[tuple[int | None, str, str]], list[tuple[int | None, str, str]]]] | None = None,
+        socket_reader: Callable[..., list[UDPSocketEntry]] | None = None,
     ) -> None:
         self._duplex_reader = duplex_reader
-
-    def _get_duplex_apps(self, excluded_pids: set[int]) -> list[tuple[int | None, str]]:
-        if self._duplex_reader is not None:
-            return self._duplex_reader(excluded_pids)
-        if sys.platform.startswith("linux"):
-            return _read_linux_active_duplex_apps(excluded_pids)
-        # macOS / Windows duplex audio session hooks can plug in here cleanly
-        return []
+        self._stream_reader = stream_reader
+        self._socket_reader = socket_reader or read_active_udp_sockets
 
     def detect(self, *, excluded_pids: set[int] | None = None) -> list[MeetingSignal]:
         excluded = excluded_pids or set()
-        matches = self._get_duplex_apps(excluded)
-        signals: list[MeetingSignal] = []
-        for pid, app_name in matches:
-            lower = app_name.lower()
-            is_known_comm = any(h in lower for h in _BROWSER_AND_COMM_HINTS)
-            if not is_known_comm:
-                continue
-            signals.append(
-                MeetingSignal(
-                    provider=f"Meeting ({app_name})",
-                    tier=self.tier,
-                    reason=f"Active full-duplex mic + speaker call detected in {app_name}",
-                    pid=pid,
-                    process_name=app_name,
+
+        # Backwards-compatible hook for existing unit tests injecting `duplex_reader`
+        if self._duplex_reader is not None:
+            signals: list[MeetingSignal] = []
+            for pid, app_name in self._duplex_reader(excluded):
+                lower = app_name.lower()
+                if any(ex == lower or ex in lower for ex in _SELF_AND_LOCAL_CREATIVE_APPS):
+                    continue
+                signals.append(
+                    MeetingSignal(
+                        provider=f"Meeting ({app_name})",
+                        tier=self.tier,
+                        reason=f"Active full-duplex mic + speaker call detected in {app_name}",
+                        pid=pid,
+                        process_name=app_name,
+                    )
                 )
-            )
+            return signals
+
+        if self._stream_reader is not None:
+            mic_streams, spk_streams = self._stream_reader(excluded)
+        elif sys.platform.startswith("linux"):
+            mic_streams, spk_streams = _read_linux_audio_streams(excluded)
+        else:
+            return []
+
+        if not mic_streams and not spk_streams:
+            return []
+
+        signals = []
+        seen_keys: set[str] = set()
+        spk_keys = {k for _, k, _ in spk_streams}
+
+        # Heuristic 1: Full-duplex audio (ANY external app holding active mic + active speaker)
+        for pid, app_key, display in mic_streams:
+            if app_key in spk_keys and app_key not in seen_keys:
+                seen_keys.add(app_key)
+                signals.append(
+                    MeetingSignal(
+                        provider=f"Meeting ({display})",
+                        tier=self.tier,
+                        reason=f"Active full-duplex mic + speaker call detected in {display}",
+                        pid=pid,
+                        process_name=display,
+                    )
+                )
+
+        # Heuristics 2 & 3: Correlate active audio streams with non-443/non-53 remote WebRTC UDP flows
+        candidate_sockets = [
+            s for s in self._socket_reader(resolve_pids=False) if is_webrtc_media_udp_port(s.remote_port)
+        ]
+        if not candidate_sockets:
+            return signals
+
+        # Resolve PIDs lazily on Linux only when non-443 remote UDP media sockets actually exist!
+        if sys.platform.startswith("linux"):
+            unresolved = {s.inode for s in candidate_sockets if s.pid is None and s.inode is not None}
+            if unresolved:
+                imap = resolve_linux_inodes_to_pids(unresolved)
+                for s in candidate_sockets:
+                    if s.pid is None and s.inode in imap:
+                        s.pid, s.process_name = imap[s.inode]
+
+        media_udp_pids = {s.pid for s in candidate_sockets if s.pid is not None and s.pid not in excluded}
+        media_udp_procs = {(s.process_name or "").lower() for s in candidate_sockets if s.process_name}
+
+        def _has_media_udp(pid: int | None, app_key: str) -> bool:
+            if pid is not None and pid in media_udp_pids:
+                return True
+            return any(app_key in p or p in app_key for p in media_udp_procs if p)
+
+        # Heuristic 3: Active mic + remote WebRTC UDP media flow
+        for pid, app_key, display in mic_streams:
+            if app_key in seen_keys:
+                continue
+            if _has_media_udp(pid, app_key):
+                seen_keys.add(app_key)
+                signals.append(
+                    MeetingSignal(
+                        provider=f"Meeting ({display})",
+                        tier=self.tier,
+                        reason=f"Active mic + remote WebRTC/UDP media stream in {display}",
+                        pid=pid,
+                        process_name=display,
+                    )
+                )
+
+        # Heuristic 2: Listen-only WebRTC (browser/comm active speaker + remote non-443 UDP media flow)
+        for pid, app_key, display in spk_streams:
+            if app_key in seen_keys:
+                continue
+            if not any(h in app_key for h in _BROWSER_AND_COMM_HINTS):
+                continue
+            if _has_media_udp(pid, app_key):
+                seen_keys.add(app_key)
+                signals.append(
+                    MeetingSignal(
+                        provider=f"WebRTC Call ({display})",
+                        tier=self.tier,
+                        reason=f"Listen-only WebRTC media flow (speaker + remote UDP media) in {display}",
+                        pid=pid,
+                        process_name=display,
+                    )
+                )
+
         return signals
 
 

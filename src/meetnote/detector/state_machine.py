@@ -51,6 +51,11 @@ class MeetingStateMachine:
         self._candidate_enter_since: float | None = None
         self._candidate_exit_since: float | None = None
 
+    @property
+    def has_pending_transition(self) -> bool:
+        """True while debouncing a candidate IDLE->IN_MEETING or IN_MEETING->IDLE transition."""
+        return self._candidate_enter_since is not None or self._candidate_exit_since is not None
+
     @staticmethod
     def _pick_primary_signal(signals: list[MeetingSignal]) -> MeetingSignal | None:
         if not signals:

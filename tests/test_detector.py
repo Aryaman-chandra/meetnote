@@ -447,3 +447,107 @@ def test_windows_capability_detector_browsers_native_and_self_exclusion() -> Non
     sigs2 = det_unlisted.detect()
     assert len(sigs2) == 1
     assert sigs2[0].provider == "Meeting (Edge)"
+
+    # General-case Windows heuristic: unknown desktop app holding BOTH mic + webcam matches,
+    # while creative tools like OBS holding both are ignored
+    det_general = WindowsCapabilityDetector(
+        usage_reader=lambda: [
+            WindowsActiveDeviceUsage("microphone", "C:#Apps#customcall.exe", "customcall", False, 100),
+            WindowsActiveDeviceUsage("webcam", "C:#Apps#customcall.exe", "customcall", False, 100),
+            WindowsActiveDeviceUsage("microphone", "C:#Apps#obs64.exe", "obs64", False, 100),
+            WindowsActiveDeviceUsage("webcam", "C:#Apps#obs64.exe", "obs64", False, 100),
+        ],
+        title_reader=lambda: [],
+    )
+    sigs3 = det_general.detect()
+    assert len(sigs3) == 1
+    assert sigs3[0].provider == "Meeting (customcall)"
+
+
+def test_general_case_heuristics_listen_only_webrtc_and_no_youtube_fp() -> None:
+    # 1. Webex Tier 1 CIDR matches deterministically
+    webex_det = NetworkCIDRDetector(
+        socket_reader=lambda resolve_pids=False: [
+            UDPSocketEntry(remote_ip="170.72.10.25", remote_port=9000, pid=500, process_name="webex")
+        ]
+    )
+    assert [s.provider for s in webex_det.detect()] == ["Webex"]
+
+    # 2. YouTube in Chrome: active speaker + UDP 443 (QUIC) must NOT trigger a false positive!
+    det_yt = MediaSessionFallbackDetector(
+        stream_reader=lambda _ex: ([], [(1001, "chrome", "Google Chrome")]),
+        socket_reader=lambda resolve_pids=False: [
+            UDPSocketEntry(remote_ip="142.250.82.10", remote_port=443, pid=1001, process_name="chrome")
+        ],
+    )
+    assert det_yt.detect() == []
+
+    # 3. Listen-only webinar on an unlisted WebRTC platform (e.g. LiveKit / Jitsi on UDP 10000):
+    #    Chrome active speaker + remote non-443 UDP media socket -> DETECTED!
+    det_listen_only = MediaSessionFallbackDetector(
+        stream_reader=lambda _ex: ([], [(1002, "chrome", "Google Chrome")]),
+        socket_reader=lambda resolve_pids=False: [
+            UDPSocketEntry(remote_ip="203.0.113.55", remote_port=10000, pid=1002, process_name="chrome")
+        ],
+    )
+    lo_sigs = det_listen_only.detect()
+    assert len(lo_sigs) == 1
+    assert lo_sigs[0].provider == "WebRTC Call (Google Chrome)"
+
+    # 4. Unlisted desktop app (full-duplex mic + speaker) -> DETECTED even without hardcoded name!
+    det_custom_duplex = MediaSessionFallbackDetector(
+        stream_reader=lambda _ex: (
+            [(2001, "acme-call", "Acme Call")],
+            [(2001, "acme-call", "Acme Call")],
+        ),
+        socket_reader=lambda resolve_pids=False: [],
+    )
+    dup_sigs = det_custom_duplex.detect()
+    assert len(dup_sigs) == 1
+    assert dup_sigs[0].provider == "Meeting (Acme Call)"
+
+    # 5. Active mic + remote STUN/UDP media flow before remote speaks -> DETECTED!
+    det_mic_udp = MediaSessionFallbackDetector(
+        stream_reader=lambda _ex: ([(3001, "voip-app", "VoIP App")], []),
+        socket_reader=lambda resolve_pids=False: [
+            UDPSocketEntry(remote_ip="198.51.100.20", remote_port=3478, pid=3001, process_name="voip-app")
+        ],
+    )
+    mu_sigs = det_mic_udp.detect()
+    assert len(mu_sigs) == 1
+    assert mu_sigs[0].provider == "Meeting (VoIP App)"
+
+
+def test_adaptive_polling_tightens_on_candidate_and_in_meeting() -> None:
+    det = _ToggleableDetector()
+    mgr = MeetingDetectorManager(
+        DetectorConfig(
+            enabled=True,
+            mode="passive",
+            poll_interval_seconds=2.0,
+            idle_poll_interval_seconds=6.0,
+            enter_debounce_seconds=5.0,
+            exit_debounce_seconds=10.0,
+        ),
+        detectors=[det],
+        get_recording_active=lambda: False,
+        on_start_recording=lambda _t: None,
+        on_stop_recording=lambda: None,
+    )
+    # Cleanly IDLE -> relaxed 6.0s poll
+    assert mgr._next_poll_delay() == 6.0
+
+    # Candidate signal starts debouncing -> tightens immediately to 2.0s
+    det.active = True
+    mgr.poll_once(now=0.0)
+    assert mgr._next_poll_delay() == 2.0
+
+    # Confirmed IN_MEETING -> stays responsive at 2.0s
+    mgr.poll_once(now=5.0)
+    assert mgr._next_poll_delay() == 2.0
+
+    # Exits to IDLE -> relaxes back to 6.0s
+    det.active = False
+    mgr.poll_once(now=10.0)
+    mgr.poll_once(now=20.0)
+    assert mgr._next_poll_delay() == 6.0
