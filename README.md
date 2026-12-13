@@ -131,9 +131,9 @@ MeetNote exposes an **MCP Server** over both:
 ```
 
 ### Available MCP Capabilities
-- **Tools:** `get_recording_status`, `get_meeting_detection_status`, `start_recording`, `stop_recording`, `pause_recording`, `resume_recording`, `add_bookmark`, `list_bookmarks`, `import_audio`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript` *(supports `start_sec`, `end_sec`, `speaker` slicing)*, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
-- **Resources:** `meetnote://meetings`, `meetnote://meetings/{id}/transcript`, `meetnote://meetings/{id}/notes`
-- **Prompts:** `analyze_meeting(meeting_id)`, `audit_decisions(meeting_id)`
+- **Tools:** `get_latest_meeting` *(1-shot metadata + bookmarks + speaker stats + transcript + notes)*, `get_context_window` *(zoom ±N seconds around any timestamp/bookmark)*, `get_speaker_stats`, `update_meeting`, `list_open_action_items`, `update_action_item_status`, `list_decisions`, `process_meeting`, `export_meeting`, `get_recording_status`, `get_meeting_detection_status`, `start_recording`, `stop_recording`, `pause_recording`, `resume_recording`, `add_bookmark`, `list_bookmarks`, `import_audio`, `list_meetings`, `get_meeting`, `transcribe_meeting`, `get_transcript`, `get_notes`, `save_notes`, `rename_speaker`, `search_meetings`, `list_devices`
+- **Resources:** `meetnote://meetings`, `meetnote://meetings/latest`, `meetnote://meetings/{id}/transcript`, `meetnote://meetings/{id}/notes`, `meetnote://meetings/{id}/bookmarks`, `meetnote://action-items/open`, `meetnote://decisions`
+- **Prompts:** `analyze_meeting(meeting_id, template="general|engineering|one_on_one|standup|client")`, `identify_speakers(meeting_id)`, `weekly_digest(limit)`, `audit_decisions(meeting_id)`
 
 ---
 
@@ -193,7 +193,7 @@ systemctl --user enable --now meetnote.service
 | Stage | Providers | Notes |
 |---|---|---|
 | **STT** | `faster-whisper`, `whisper-cpp`, `openai-compatible` | `faster-whisper` (`base.en`, `int8`, Silero VAD) decodes 16 kHz PCM directly without PyAV and unloads RAM after transcription. |
-| **Diarization** | `none`, `lightweight`, `pyannote` | Dual-track already separates `"Me"` vs `"Remote"`. Enable `lightweight` (CPU spectral clustering) or `pyannote` to split `"Remote 1"`, `"Remote 2"`, etc. |
+| **Diarization** | `none`, `lightweight`, `sherpa-onnx`, `pyannote` | Dual-track already separates `"Me"` vs `"Remote"`. `lightweight` uses CPU MFCC + Pitch (F0) + Silhouette Auto-K + micro-flip smoothing; `sherpa-onnx` adds ~30 MB CPU neural embeddings without PyTorch; `pyannote` gives full neural diarization. |
 | **LLM** | `none`, `ollama`, `openai-compatible`, `anthropic`, `mcp-tool` | Default is `none` (MCP Agent workflow). Switch to `ollama`, `openai-compatible`, `anthropic`, or `mcp-tool` anytime. |
 
 ---

@@ -9,6 +9,7 @@ from meetnote.providers.diarization import (
     LightweightDiarizationProvider,
     NoneDiarizationProvider,
     PyannoteDiarizationProvider,
+    SherpaOnnxDiarizationProvider,
 )
 from meetnote.providers.llm import (
     AnthropicLLMProvider,
@@ -40,6 +41,7 @@ class ProviderHub:
         # Built-in Diarization
         self.diarization.register("none", NoneDiarizationProvider())
         self.diarization.register("lightweight", LightweightDiarizationProvider())
+        self.diarization.register("sherpa-onnx", SherpaOnnxDiarizationProvider())
         self.diarization.register("pyannote", PyannoteDiarizationProvider())
 
         # Built-in LLM / Extraction

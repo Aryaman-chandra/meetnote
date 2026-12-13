@@ -22,6 +22,8 @@ from meetnote.detector.manager import MeetingDetectorManager
 from meetnote.models import (
     AudioDevice,
     Bookmark,
+    CrossMeetingActionItem,
+    CrossMeetingDecision,
     Meeting,
     MeetingDetail,
     MeetingNotes,
@@ -33,6 +35,7 @@ from meetnote.models import (
     RenameSpeakerRequest,
     SaveNotesRequest,
     SearchResult,
+    SpeakerStats,
     StartRecordingRequest,
     StopRecordingRequest,
     TranscriptSegment,
@@ -499,6 +502,130 @@ class MeetNoteService:
 
     def search(self, query: str, limit: int = 30) -> list[SearchResult]:
         return self.store.search(query, limit=limit)
+
+    def get_speaker_stats(self, meeting_id: str) -> list[SpeakerStats]:
+        segments = self.store.get_transcript(meeting_id)
+        if not segments:
+            return []
+        totals: dict[str, dict[str, float]] = {}
+        total_sec = 0.0
+        for seg in segments:
+            dur = max(0.0, seg.end - seg.start)
+            total_sec += dur
+            entry = totals.setdefault(seg.speaker, {"segs": 0.0, "words": 0.0, "sec": 0.0})
+            entry["segs"] += 1
+            entry["words"] += len(seg.text.split())
+            entry["sec"] += dur
+        stats = [
+            SpeakerStats(
+                speaker=spk,
+                segment_count=int(v["segs"]),
+                word_count=int(v["words"]),
+                speaking_seconds=round(v["sec"], 2),
+                share_percent=round((v["sec"] / total_sec) * 100.0, 1) if total_sec > 0 else 0.0,
+            )
+            for spk, v in totals.items()
+        ]
+        return sorted(stats, key=lambda s: s.speaking_seconds, reverse=True)
+
+    def get_context_window(
+        self,
+        meeting_id: str,
+        timestamp_seconds: float,
+        *,
+        window_seconds: float = 45.0,
+    ) -> list[TranscriptSegment]:
+        start_sec = max(0.0, timestamp_seconds - window_seconds)
+        end_sec = timestamp_seconds + window_seconds
+        return self.get_transcript(meeting_id, start_sec=start_sec, end_sec=end_sec)
+
+    def list_action_items(
+        self,
+        *,
+        owner: str | None = None,
+        status: str | None = "open",
+        limit: int = 50,
+    ) -> list[CrossMeetingActionItem]:
+        owner_needle = owner.strip().lower() if owner else None
+        status_needle = status.strip().lower() if status else None
+        items: list[CrossMeetingActionItem] = []
+        for m in self.store.list_meetings(limit=200):
+            notes = self.store.get_notes(m.id)
+            if not notes or not notes.action_items:
+                continue
+            for idx, act in enumerate(notes.action_items):
+                if status_needle and act.status.lower() != status_needle:
+                    continue
+                if owner_needle and owner_needle not in act.owner.lower():
+                    continue
+                items.append(
+                    CrossMeetingActionItem(
+                        meeting_id=m.id,
+                        meeting_title=m.title,
+                        created_at=m.created_at,
+                        index=idx,
+                        task=act.task,
+                        owner=act.owner,
+                        deadline=act.deadline,
+                        timestamp=act.timestamp,
+                        status=act.status,
+                    )
+                )
+                if len(items) >= limit:
+                    return items
+        return items
+
+    def update_action_item_status(
+        self, meeting_id: str, index: int, status: str
+    ) -> CrossMeetingActionItem:
+        meeting = self.store.get_meeting(meeting_id)
+        if not meeting:
+            raise KeyError(f"Meeting not found: {meeting_id}")
+        notes = self.store.get_notes(meeting_id)
+        if not notes or index < 0 or index >= len(notes.action_items):
+            raise IndexError(f"Action item index {index} out of range for meeting {meeting_id}")
+        notes.action_items[index].status = status.strip().lower()
+        self.store.save_notes(meeting_id, notes)
+        act = notes.action_items[index]
+        self._emit_event("notes_updated", {"meeting_id": meeting_id})
+        return CrossMeetingActionItem(
+            meeting_id=meeting.id,
+            meeting_title=meeting.title,
+            created_at=meeting.created_at,
+            index=index,
+            task=act.task,
+            owner=act.owner,
+            deadline=act.deadline,
+            timestamp=act.timestamp,
+            status=act.status,
+        )
+
+    def list_decisions(
+        self, *, query: str | None = None, limit: int = 50
+    ) -> list[CrossMeetingDecision]:
+        needle = query.strip().lower() if query else None
+        decisions: list[CrossMeetingDecision] = []
+        for m in self.store.list_meetings(limit=200):
+            notes = self.store.get_notes(m.id)
+            if not notes or not notes.decisions:
+                continue
+            for dec in notes.decisions:
+                if needle and needle not in dec.decision.lower() and needle not in dec.rationale.lower():
+                    continue
+                decisions.append(
+                    CrossMeetingDecision(
+                        meeting_id=m.id,
+                        meeting_title=m.title,
+                        created_at=m.created_at,
+                        decision=dec.decision,
+                        timestamp=dec.timestamp,
+                        rationale=dec.rationale,
+                        decided_by=list(dec.decided_by),
+                    )
+                )
+                if len(decisions) >= limit:
+                    return decisions
+        return decisions
 
     def export_meeting(self, meeting_id: str, fmt: str = "md") -> str:
         detail = self.get_meeting_detail(meeting_id)

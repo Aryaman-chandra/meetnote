@@ -199,6 +199,36 @@ class SearchResult(BaseModel):
     speaker: str | None = None
 
 
+class SpeakerStats(BaseModel):
+    speaker: str
+    segment_count: int = 0
+    word_count: int = 0
+    speaking_seconds: float = 0.0
+    share_percent: float = 0.0
+
+
+class CrossMeetingActionItem(BaseModel):
+    meeting_id: str
+    meeting_title: str
+    created_at: datetime
+    index: int
+    task: str
+    owner: str = "Unassigned"
+    deadline: str | None = None
+    timestamp: str = ""
+    status: str = "open"
+
+
+class CrossMeetingDecision(BaseModel):
+    meeting_id: str
+    meeting_title: str
+    created_at: datetime
+    decision: str
+    timestamp: str = ""
+    rationale: str = ""
+    decided_by: list[str] = Field(default_factory=list)
+
+
 class ProcessRequest(BaseModel):
     stt_provider: str | None = None
     stt_model: str | None = None

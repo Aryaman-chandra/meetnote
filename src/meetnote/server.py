@@ -378,6 +378,57 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     ) -> list[dict[str, Any]]:
         return [r.model_dump(mode="json") for r in svc.search(q, limit=limit)]
 
+    @app.get("/api/meetings/{meeting_id}/speaker-stats")
+    async def speaker_stats(meeting_id: str) -> list[dict[str, Any]]:
+        try:
+            return [s.model_dump(mode="json") for s in svc.get_speaker_stats(meeting_id)]
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/meetings/{meeting_id}/context")
+    async def transcript_context(
+        meeting_id: str,
+        timestamp_seconds: float = Query(..., ge=0.0),
+        window_seconds: float = Query(default=45.0, ge=1.0, le=600.0),
+    ) -> list[dict[str, Any]]:
+        try:
+            segs = svc.get_context_window(
+                meeting_id, timestamp_seconds, window_seconds=window_seconds
+            )
+            return [s.model_dump(mode="json") for s in segs]
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/action-items")
+    async def list_action_items(
+        owner: str | None = None,
+        status: str | None = "open",
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return [
+            a.model_dump(mode="json")
+            for a in svc.list_action_items(owner=owner, status=status, limit=limit)
+        ]
+
+    @app.patch("/api/meetings/{meeting_id}/action-items/{index}")
+    async def update_action_item(
+        meeting_id: str, index: int, payload: dict[str, str]
+    ) -> dict[str, Any]:
+        status_val = payload.get("status", "done")
+        try:
+            return svc.update_action_item_status(meeting_id, index, status_val).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/decisions")
+    async def list_decisions(
+        q: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return [d.model_dump(mode="json") for d in svc.list_decisions(query=q, limit=limit)]
+
     # ------------------------------------------------------------------
     # Live Server-Sent Events (SSE) for instant CLI <-> GUI <-> MCP sync
     # ------------------------------------------------------------------

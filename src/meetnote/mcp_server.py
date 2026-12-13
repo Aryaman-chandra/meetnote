@@ -34,6 +34,8 @@ from meetnote.models import (
     StartRecordingRequest,
     StopRecordingRequest,
     TopicBreakdown,
+    TranscriptSegment,
+    UpdateMeetingRequest,
 )
 from meetnote.providers.llm import (
     NOTES_JSON_SCHEMA_HINT,
@@ -92,16 +94,31 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
     mcp = MCPServer(
         "MeetNote",
         instructions=(
-            "MeetNote records local meetings (dual-track microphone + system speaker output) "
-            "and generates exact timestamped transcripts. Use these tools to inspect meetings, "
-            "trigger local audio-to-text transcription, read timestamped transcript slices, "
-            "search across meetings, and save structured timestamped breakdowns, decisions, "
-            "and action items back into MeetNote."
+            "MeetNote records local meetings (dual-track microphone + system speaker output), "
+            "diarizes remote speakers, and produces exact timestamped transcripts. "
+            "Start with `get_latest_meeting` for recent calls or `list_meetings`/`search_meetings` "
+            "for older ones. Use `get_context_window` to zoom into specific timestamps or bookmarks "
+            "without loading full transcripts, `get_speaker_stats` + `rename_speaker` to identify "
+            "speakers, `update_meeting` to set descriptive titles/tags, `save_notes` to persist "
+            "structured timestamped breakdowns/decisions/action items back into MeetNote, and "
+            "`list_open_action_items`/`list_decisions` to track commitments across all meetings."
         ),
     )
 
     def _use_daemon() -> bool:
         return (not use_direct_only) and bridge._daemon_available()
+
+    async def _daemon_or_local(method: str, path: str, local_fn, *, json_body: Any = None, params: dict[str, Any] | None = None, timeout: float = 300.0):
+        """Call the running daemon when available, falling back cleanly to local service on 404/offline."""
+        if _use_daemon():
+            try:
+                return await bridge.api_request(
+                    method, path, json_body=json_body, params=params, timeout=timeout
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+        return local_fn()
 
     # ------------------------------------------------------------------
     # MCP TOOLS
@@ -434,11 +451,193 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
 
     @mcp.tool()
     async def list_devices() -> str:
-        """List available PipeWire/PulseAudio microphones and speaker output monitors."""
+        """List available microphones and speaker output monitors for the current OS."""
         if _use_daemon():
             data = await bridge.api_request("GET", "/api/devices")
             return json.dumps(data, indent=2)
         return json.dumps([d.model_dump(mode="json") for d in bridge.local.list_devices()], indent=2)
+
+    @mcp.tool()
+    async def get_latest_meeting(
+        include_transcript: bool = True,
+        include_notes: bool = True,
+    ) -> str:
+        """
+        One-shot retrieval of the most recent meeting: metadata, bookmarks, speaker stats,
+        and (optionally) its full timestamped transcript and saved notes.
+        Ideal starting point for prompts like 'summarize my last meeting'.
+        """
+        meetings = json.loads(await list_meetings(limit=1))
+        if not meetings:
+            return json.dumps({"error": "No meetings recorded yet."}, indent=2)
+        mid = str(meetings[0]["id"])
+        result: dict[str, Any] = {
+            "meeting": meetings[0],
+            "bookmarks": json.loads(await list_bookmarks(mid)),
+            "speaker_stats": json.loads(await get_speaker_stats(mid)),
+        }
+        if include_transcript:
+            result["transcript_markdown"] = await get_transcript(mid, format="markdown")
+        if include_notes:
+            result["notes_markdown"] = await get_notes(mid, format="markdown")
+        return json.dumps(result, indent=2)
+
+    @mcp.tool()
+    async def get_context_window(
+        meeting_id: str,
+        timestamp_seconds: float,
+        window_seconds: float = 45.0,
+        format: str = "markdown",
+    ) -> str:
+        """
+        Read a focused slice of a transcript around `timestamp_seconds` (±`window_seconds`).
+        Ideal for zooming into a bookmark, decision, or specific moment in a long 1-2 hour meeting.
+        """
+        data = await _daemon_or_local(
+            "GET",
+            f"/api/meetings/{meeting_id}/context",
+            lambda: [
+                s.model_dump(mode="json")
+                for s in bridge.local.get_context_window(
+                    meeting_id, timestamp_seconds, window_seconds=window_seconds
+                )
+            ],
+            params={"timestamp_seconds": timestamp_seconds, "window_seconds": window_seconds},
+        )
+        if format.lower() == "json":
+            return json.dumps(data, indent=2)
+        segs = [TranscriptSegment.model_validate(s) for s in data]
+        return format_transcript_for_llm(segs) if segs else "(No transcript segments in that window)"
+
+    @mcp.tool()
+    async def get_speaker_stats(meeting_id: str) -> str:
+        """Return talk-time seconds, share percentage, word count, and turn count per speaker."""
+        data = await _daemon_or_local(
+            "GET",
+            f"/api/meetings/{meeting_id}/speaker-stats",
+            lambda: [s.model_dump(mode="json") for s in bridge.local.get_speaker_stats(meeting_id)],
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def update_meeting(
+        meeting_id: str,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> str:
+        """Update a meeting's title (e.g. replace auto-generated date title) and/or tags."""
+        req = UpdateMeetingRequest(title=title, tags=tags)
+        data = await _daemon_or_local(
+            "PATCH",
+            f"/api/meetings/{meeting_id}",
+            lambda: bridge.local.update_meeting(meeting_id, req).model_dump(mode="json"),
+            json_body=req.model_dump(mode="json"),
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def list_open_action_items(
+        owner: str | None = None,
+        include_done: bool = False,
+        limit: int = 50,
+    ) -> str:
+        """List open (or all) action items aggregated across every recorded meeting."""
+        status_filter = None if include_done else "open"
+        params: dict[str, Any] = {"limit": limit}
+        if owner:
+            params["owner"] = owner
+        if status_filter is not None:
+            params["status"] = status_filter
+        data = await _daemon_or_local(
+            "GET",
+            "/api/action-items",
+            lambda: [
+                a.model_dump(mode="json")
+                for a in bridge.local.list_action_items(
+                    owner=owner, status=status_filter, limit=limit
+                )
+            ],
+            params=params,
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def update_action_item_status(
+        meeting_id: str,
+        index: int,
+        status: str = "done",
+    ) -> str:
+        """Mark an action item in a meeting as 'done' or 'open' (0-based index from list_open_action_items)."""
+        data = await _daemon_or_local(
+            "PATCH",
+            f"/api/meetings/{meeting_id}/action-items/{index}",
+            lambda: bridge.local.update_action_item_status(meeting_id, index, status).model_dump(
+                mode="json"
+            ),
+            json_body={"status": status},
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def list_decisions(query: str | None = None, limit: int = 50) -> str:
+        """List decisions made across all meetings (optionally filtered by keyword/topic)."""
+        params: dict[str, Any] = {"limit": limit}
+        if query:
+            params["q"] = query
+        data = await _daemon_or_local(
+            "GET",
+            "/api/decisions",
+            lambda: [
+                d.model_dump(mode="json")
+                for d in bridge.local.list_decisions(query=query, limit=limit)
+            ],
+            params=params,
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def process_meeting(
+        meeting_id: str,
+        stt_provider: str | None = None,
+        stt_model: str | None = None,
+        diarization_provider: str | None = None,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
+        language: str | None = None,
+        skip_stt: bool = False,
+    ) -> str:
+        """Run the full MeetNote processing pipeline (STT + optional diarization + optional LLM notes)."""
+        req = ProcessRequest(
+            stt_provider=stt_provider,
+            stt_model=stt_model,
+            diarization_provider=diarization_provider,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            language=language,
+            skip_stt=skip_stt,
+        )
+        if _use_daemon():
+            data = await bridge.api_request(
+                "POST",
+                f"/api/meetings/{meeting_id}/process",
+                params={"sync": "true"},
+                json_body=req.model_dump(mode="json"),
+                timeout=1800.0,
+            )
+            return json.dumps(data.get("meeting", data), indent=2)
+        detail = await bridge.local.process_meeting(meeting_id, req)
+        return detail.meeting.model_dump_json(indent=2)
+
+    @mcp.tool()
+    async def export_meeting(meeting_id: str, format: str = "md") -> str:
+        """Export a meeting in 'md' (combined), 'notes_md', 'transcript_md', 'srt', or 'json' format."""
+        data = await _daemon_or_local(
+            "GET",
+            f"/api/meetings/{meeting_id}/export",
+            lambda: bridge.local.export_meeting(meeting_id, fmt=format),
+            params={"fmt": format},
+        )
+        return data if isinstance(data, str) else json.dumps(data, indent=2)
 
     # ------------------------------------------------------------------
     # MCP RESOURCES
@@ -446,6 +645,10 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
     @mcp.resource("meetnote://meetings")
     async def resource_meetings() -> str:
         return await list_meetings(limit=50)
+
+    @mcp.resource("meetnote://meetings/latest")
+    async def resource_latest_meeting() -> str:
+        return await get_latest_meeting(include_transcript=True, include_notes=True)
 
     @mcp.resource("meetnote://meetings/{meeting_id}/transcript")
     async def resource_transcript(meeting_id: str) -> str:
@@ -455,12 +658,50 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
     async def resource_notes(meeting_id: str) -> str:
         return await get_notes(meeting_id, format="markdown")
 
+    @mcp.resource("meetnote://meetings/{meeting_id}/bookmarks")
+    async def resource_bookmarks(meeting_id: str) -> str:
+        return await list_bookmarks(meeting_id)
+
+    @mcp.resource("meetnote://action-items/open")
+    async def resource_open_actions() -> str:
+        return await list_open_action_items(include_done=False, limit=100)
+
+    @mcp.resource("meetnote://decisions")
+    async def resource_decisions() -> str:
+        return await list_decisions(limit=100)
+
     # ------------------------------------------------------------------
-    # MCP PROMPTS (ready-to-use workflows for connected LLM agents)
+    # MCP PROMPTS (ready-to-use workflows & templates for connected LLM agents)
     # ------------------------------------------------------------------
+    _TEMPLATE_GUIDANCE: dict[str, str] = {
+        "general": (
+            "Focus on chronological topic-by-topic breakdown, exact decisions with rationale, "
+            "concrete action items with owners & deadlines, and open questions."
+        ),
+        "engineering": (
+            "Engineering / Architecture template: capture technical trade-offs, benchmarks/metrics, "
+            "API/schema/infra decisions, rejected alternatives, technical debt/risks, and PR/ticket owners."
+        ),
+        "one_on_one": (
+            "1-on-1 template: capture goals & progress updates, feedback given/received, blockers, "
+            "career/growth discussion points, and commitments for both manager and report."
+        ),
+        "standup": (
+            "Standup template: break down per speaker what was completed, what is planned next, "
+            "blockers raised, and any quick coordination decisions."
+        ),
+        "client": (
+            "Client / External Call template: capture client requirements, scope/pricing commitments, "
+            "objections or concerns, timelines promised, and explicit follow-ups with owners."
+        ),
+    }
+
     @mcp.prompt()
-    async def analyze_meeting(meeting_id: str) -> str:
-        """Produce a thorough timestamped breakdown, decisions, and action items, then save them."""
+    async def analyze_meeting(meeting_id: str, template: str = "general") -> str:
+        """
+        Produce a thorough timestamped breakdown, decisions, and action items, then save them.
+        Supported templates: general, engineering, one_on_one, standup, client.
+        """
         transcript = await get_transcript(meeting_id, format="markdown")
         bm_raw = json.loads(await list_bookmarks(meeting_id))
         bookmarks = [Bookmark.model_validate(b) for b in bm_raw] if bm_raw else []
@@ -471,20 +712,62 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
             if bm_formatted
             else ""
         )
+        stats_raw = json.loads(await get_speaker_stats(meeting_id))
+        stats_lines = [
+            f"- {s['speaker']}: {s['speaking_seconds']}s ({s['share_percent']}%, {s['word_count']} words)"
+            for s in stats_raw
+        ]
+        stats_section = (
+            "\nSpeaker Talk-Time Breakdown:\n" + "\n".join(stats_lines) + "\n"
+            if stats_lines
+            else ""
+        )
+        tmpl_note = _TEMPLATE_GUIDANCE.get(template.lower(), _TEMPLATE_GUIDANCE["general"])
         return (
-            f"Analyze meeting `{meeting_id}` thoroughly. Unlike generic summaries, preserve "
-            "EXACTLY what was said, debated, and decided, with exact timestamp citations.\n\n"
+            f"Analyze meeting `{meeting_id}` thoroughly using the `{template}` template.\n"
+            f"Template guidance: {tmpl_note}\n"
+            "Unlike generic summaries, preserve EXACTLY what was said, debated, and decided, "
+            "anchored to exact `[MM:SS]` timestamps.\n\n"
             f"1. Read the full timestamped transcript below.\n"
-            f"2. Extract:\n"
-            f"   - Overview\n"
-            f"   - Chronological Topic-by-Topic Breakdown with [start_time - end_time] and specific key points\n"
-            f"   - Exact Decisions Made with [timestamp], rationale, and who agreed\n"
-            f"   - Action Items with owner, deadline (if mentioned), and [timestamp]\n"
-            f"   - Open Questions / Unresolved Risks with [timestamp]\n"
-            f"3. Call the `save_notes` tool for meeting `{meeting_id}` with the structured fields "
-            f"following this schema:\n{NOTES_JSON_SCHEMA_HINT}\n"
-            f"{bm_section}"
+            f"2. If the meeting still has a generic date title, call `update_meeting` with a concise, "
+            f"descriptive title and relevant tags.\n"
+            f"3. If generic labels like 'Remote 1' can be identified from greetings/mentions in the "
+            f"transcript, offer or apply `rename_speaker`.\n"
+            f"4. Call `save_notes` for meeting `{meeting_id}` with structured fields matching:\n"
+            f"{NOTES_JSON_SCHEMA_HINT}\n"
+            f"{stats_section}{bm_section}\n"
             f"Transcript:\n{transcript}"
+        )
+
+    @mcp.prompt()
+    async def identify_speakers(meeting_id: str) -> str:
+        """Infer real names for diarized labels ('Remote 1', 'Remote 2', ...) from transcript clues."""
+        transcript = await get_transcript(meeting_id, format="markdown")
+        stats = await get_speaker_stats(meeting_id)
+        return (
+            f"Inspect meeting `{meeting_id}` to identify the real names behind generic speaker labels "
+            "(such as `Remote`, `Remote 1`, `Remote 2`).\n"
+            "Look for greetings ('Hey Alex...'), self-introductions, handoffs ('Over to you, Priya'), "
+            "and role context. Report your evidence with exact `[MM:SS]` citations, and call "
+            "`rename_speaker` for any speaker you can identify with high confidence.\n\n"
+            f"Speaker Stats:\n{stats}\n\n"
+            f"Transcript:\n{transcript}"
+        )
+
+    @mcp.prompt()
+    async def weekly_digest(limit: int = 15) -> str:
+        """Aggregate recent meetings, decisions, and open action items into an executive digest."""
+        meetings = await list_meetings(limit=limit)
+        actions = await list_open_action_items(include_done=False, limit=100)
+        decisions = await list_decisions(limit=100)
+        return (
+            "Produce a concise, high-signal cross-meeting digest from the recent MeetNote data below:\n"
+            "1. Key Decisions Made (grouped by theme, with meeting title & timestamp)\n"
+            "2. Open Action Items (grouped by owner, highlighting deadlines/overdue items)\n"
+            "3. Recurring Risks, Blockers, or Unresolved Threads\n\n"
+            f"Recent Meetings:\n{meetings}\n\n"
+            f"Decisions:\n{decisions}\n\n"
+            f"Open Action Items:\n{actions}"
         )
 
     @mcp.prompt()

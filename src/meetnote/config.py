@@ -63,9 +63,10 @@ class STTConfig(BaseModel):
 
 
 class DiarizationConfig(BaseModel):
-    provider: str = "none"            # none | lightweight | pyannote
+    provider: str = "none"            # none | lightweight | sherpa-onnx | pyannote
     min_speakers: int = 1
     max_speakers: int = 6
+    onnx_embedding_model_path: str = ""  # Optional 3D-Speaker / WeSpeaker .onnx model for sherpa-onnx
     hf_token_env: str = "HF_TOKEN"
     hf_token: str = ""
 

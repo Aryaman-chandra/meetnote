@@ -160,6 +160,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("-n", "--limit", type=int, default=20)
     p_search.add_argument("--json", action="store_true")
 
+    p_actions = sub.add_parser("actions", help="List open (or all) action items across all meetings")
+    p_actions.add_argument("--owner", help="Filter by owner name")
+    p_actions.add_argument("--all", dest="show_all", action="store_true", help="Include completed action items")
+    p_actions.add_argument("--json", action="store_true")
+
+    p_decs = sub.add_parser("decisions", help="List decisions across all meetings")
+    p_decs.add_argument("query", nargs="?", help="Optional filter substring")
+    p_decs.add_argument("--json", action="store_true")
+
     p_del = sub.add_parser("delete", help="Delete a meeting and its audio/notes")
     p_del.add_argument("meeting_id")
 
@@ -741,6 +750,58 @@ def main(argv: list[str] | None = None) -> int:
                 ts = f" [{r['timestamp']}]" if r.get("timestamp") else ""
                 spk = f" {r['speaker']}:" if r.get("speaker") else ""
                 print(f"{r['meeting_id']} ({r['meeting_title']}){ts}{spk} {r['snippet']}")
+            return 0
+
+        if args.command == "actions":
+            st_filter = None if args.show_all else "open"
+            if daemon_up:
+                params = {}
+                if args.owner:
+                    params["owner"] = args.owner
+                if st_filter is not None:
+                    params["status"] = st_filter
+                qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+                items = _http_json(f"{base_url}/api/action-items{qs}")
+            else:
+                from meetnote.service import MeetNoteService
+
+                items = [
+                    a.model_dump(mode="json")
+                    for a in MeetNoteService(cfg_mgr).list_action_items(owner=args.owner, status=st_filter)
+                ]
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("No matching action items.")
+                return 0
+            for a in items:
+                box = "x" if a["status"] == "done" else " "
+                due = f" (Due: {a['deadline']})" if a.get("deadline") else ""
+                print(f"[{box}] {a['meeting_id']} [{a['timestamp']}] {a['task']} — {a['owner']}{due}")
+            return 0
+
+        if args.command == "decisions":
+            if daemon_up:
+                qs = f"?{urllib.parse.urlencode({'q': args.query})}" if args.query else ""
+                items = _http_json(f"{base_url}/api/decisions{qs}")
+            else:
+                from meetnote.service import MeetNoteService
+
+                items = [
+                    d.model_dump(mode="json")
+                    for d in MeetNoteService(cfg_mgr).list_decisions(query=args.query)
+                ]
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("No decisions found.")
+                return 0
+            for d in items:
+                print(f"{d['meeting_id']} ({d['meeting_title']}) [{d['timestamp']}] {d['decision']}")
+                if d.get("rationale"):
+                    print(f"    Rationale: {d['rationale']}")
             return 0
 
         if args.command == "delete":
