@@ -487,23 +487,40 @@ class PyannoteDiarizationProvider(DiarizationProvider):
         if not avail:
             raise RuntimeError(f"pyannote unavailable: {reason}")
 
+        import gc
+        import inspect
+
+        import torch  # type: ignore[import-not-found]
         from pyannote.audio import Pipeline  # type: ignore[import-not-found]
 
         token = resolve_secret(config.diarization.hf_token, config.diarization.hf_token_env)
+        sig = inspect.signature(Pipeline.from_pretrained)
+        auth_kw = {"token": token} if "token" in sig.parameters else {"use_auth_token": token}
+
         pipeline = Pipeline.from_pretrained(
             "pyannote/speaker-diarization-3.1",
-            use_auth_token=token,
+            **auth_kw,
         )
-        diarization = pipeline(
-            str(audio_path),
-            min_speakers=config.diarization.min_speakers,
-            max_speakers=config.diarization.max_speakers,
-        )
+        try:
+            # Pass in-memory float32 waveform tensor so we never break on torchaudio/torchcodec backends
+            pcm, rate = _load_wav_mono_float32(audio_path)
+            waveform = torch.from_numpy(pcm).unsqueeze(0)
+            raw_out = pipeline(
+                {"waveform": waveform, "sample_rate": rate},
+                min_speakers=config.diarization.min_speakers,
+                max_speakers=config.diarization.max_speakers,
+            )
+            # pyannote.audio 4.x wraps Annotation in DiarizeOutput.speaker_diarization
+            annotation = getattr(raw_out, "speaker_diarization", raw_out)
 
-        turns: list[tuple[float, float, str]] = [
-            (float(turn.start), float(turn.end), str(spk))
-            for turn, _, spk in diarization.itertracks(yield_label=True)
-        ]
+            turns: list[tuple[float, float, str]] = [
+                (float(turn.start), float(turn.end), str(spk))
+                for turn, _, spk in annotation.itertracks(yield_label=True)
+            ]
+        finally:
+            del pipeline
+            gc.collect()
+
         if not turns:
             return segments
 
