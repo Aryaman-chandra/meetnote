@@ -357,3 +357,41 @@ def test_archive_wav_to_opus_and_stt_optimization_defaults(tmp_path: Path) -> No
         assert archived.exists()
         assert archived.suffix == ".opus"
         assert not wav.exists()
+
+
+def test_stt_model_switching_service_and_api(service: MeetNoteService) -> None:
+    app = create_app(service=service)
+    client = TestClient(app)
+
+    # Default config starts on base.en / en
+    r = client.get("/api/stt/models")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["active_model"] == "base.en"
+    assert data["active_language"] == "en"
+    preset_ids = {m["id"] for m in data["models"]}
+    assert {"large-v3-turbo", "small", "base.en"}.issubset(preset_ids)
+
+    # Switching from .en to multilingual automatically unlocks auto-detect (None)
+    r2 = client.put("/api/stt/model", json={"model": "large-v3-turbo"})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["active_model"] == "large-v3-turbo"
+    assert d2["active_language"] is None
+
+    # Explicit Hindi language lock
+    r3 = client.put("/api/stt/model", json={"model": "large-v3-turbo", "language": "hi"})
+    assert r3.status_code == 200
+    assert r3.json()["active_language"] == "hi"
+
+    # Switching to an English-only model restores 'en' automatically
+    r4 = client.put("/api/stt/model", json={"model": "base.en"})
+    assert r4.status_code == 200
+    assert r4.json()["active_model"] == "base.en"
+    assert r4.json()["active_language"] == "en"
+
+    # Explicit 'auto' clears language
+    r5 = client.put("/api/stt/model", json={"model": "small", "language": "auto"})
+    assert r5.status_code == 200
+    assert r5.json()["active_model"] == "small"
+    assert r5.json()["active_language"] is None

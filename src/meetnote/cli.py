@@ -176,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="List available microphones and speaker monitors for your OS")
     sub.add_parser("providers", help="List configured STT, Diarization, and LLM providers")
 
+    p_model = sub.add_parser("model", help="View or switch the active STT model and language (e.g. large-v3-turbo, base.en)")
+    p_model.add_argument("name", nargs="?", help="Model name to switch to (omit to list presets and active model)")
+    p_model.add_argument("--lang", help="Language code override ('auto' for auto-detect/Hinglish, 'hi' for Hindi, 'en' for English)")
+    p_model.add_argument("--provider", help="Optional STT provider override (faster-whisper, whisper-cpp, openai-compatible)")
+    p_model.add_argument("--json", action="store_true", help="Output raw JSON")
+
     p_doc = sub.add_parser("doctor", help="Diagnose OS audio backend, ffmpeg, devices, and setup hints")
     p_doc.add_argument("--json", action="store_true", help="Output raw JSON")
 
@@ -622,6 +628,61 @@ def main(argv: list[str] | None = None) -> int:
                     flag = "OK" if p["available"] else "UNAVAILABLE"
                     extra = f" — {p['reason']}" if p.get("reason") else ""
                     print(f"  {p['name']:18s} [{flag:11s}] {p['description']}{extra}")
+            return 0
+
+        if args.command == "model":
+            switching = bool(args.name or args.lang is not None or args.provider)
+            if switching:
+                target_model = args.name or cfg.stt.model
+                lang_arg: str | None = "__UNSET__" if args.lang is None else args.lang
+                if daemon_up:
+                    info = _http_json(
+                        f"{base_url}/api/stt/model",
+                        method="PUT",
+                        payload={
+                            "model": target_model,
+                            "language": lang_arg,
+                            "provider": args.provider,
+                        },
+                    )
+                else:
+                    from meetnote.service import MeetNoteService
+
+                    info = MeetNoteService(cfg_mgr).set_stt_model(
+                        target_model,
+                        language=lang_arg,
+                        provider=args.provider,
+                    )
+                if args.json:
+                    print(json.dumps(info, indent=2))
+                    return 0
+                lang_disp = info.get("active_language") or "auto (English / Hindi / Hinglish)"
+                print(
+                    f"Switched STT model -> {info['active_model']} "
+                    f"(provider={info['active_provider']}, language={lang_disp})"
+                )
+                return 0
+
+            if daemon_up:
+                info = _http_json(f"{base_url}/api/stt/models")
+            else:
+                from meetnote.service import MeetNoteService
+
+                info = MeetNoteService(cfg_mgr).list_stt_models()
+            if args.json:
+                print(json.dumps(info, indent=2))
+                return 0
+            lang_disp = info.get("active_language") or "auto"
+            print(
+                f"Active STT: {info['active_model']}  "
+                f"(provider={info['active_provider']}, language={lang_disp})\n"
+            )
+            print("Available local presets:")
+            for m in info.get("models", []):
+                marker = "*" if m.get("active") else " "
+                cached = "CACHED" if m.get("cached") else "not cached"
+                print(f"  {marker} {m['id']:16s} [{cached:10s}] {m['size']:8s}  {m['label']}")
+            print("\nSwitch with: meetnote model <name> [--lang auto|hi|en]")
             return 0
 
         if args.command == "list":

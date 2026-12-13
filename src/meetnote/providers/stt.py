@@ -6,12 +6,14 @@ import gc
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import wave
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -20,6 +22,105 @@ from meetnote.models import TranscriptSegment, WordTimestamp
 from meetnote.providers.base import ProgressCallback, STTProvider
 
 logger = logging.getLogger(__name__)
+
+# Curated local faster-whisper presets surfaced in CLI, Web GUI, and MCP.
+STT_MODEL_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "large-v3-turbo",
+        "label": "Large v3 Turbo — Best Hindi / Hinglish / Multilingual",
+        "multilingual": True,
+        "size": "~1.6 GB",
+        "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    },
+    {
+        "id": "small",
+        "label": "Small — Fast Multilingual (Hindi / Hinglish / English)",
+        "multilingual": True,
+        "size": "~480 MB",
+        "repo": "Systran/faster-whisper-small",
+    },
+    {
+        "id": "medium",
+        "label": "Medium — High-Accuracy Multilingual",
+        "multilingual": True,
+        "size": "~1.5 GB",
+        "repo": "Systran/faster-whisper-medium",
+    },
+    {
+        "id": "base.en",
+        "label": "Base (EN) — Fastest English-Only",
+        "multilingual": False,
+        "size": "~145 MB",
+        "repo": "Systran/faster-whisper-base.en",
+    },
+    {
+        "id": "small.en",
+        "label": "Small (EN) — Balanced English-Only",
+        "multilingual": False,
+        "size": "~480 MB",
+        "repo": "Systran/faster-whisper-small.en",
+    },
+    {
+        "id": "tiny.en",
+        "label": "Tiny (EN) — Ultra-Fast English-Only",
+        "multilingual": False,
+        "size": "~75 MB",
+        "repo": "Systran/faster-whisper-tiny.en",
+    },
+]
+
+_FASTER_WHISPER_REPOS: dict[str, str] = {
+    "tiny.en": "Systran/faster-whisper-tiny.en",
+    "tiny": "Systran/faster-whisper-tiny",
+    "base.en": "Systran/faster-whisper-base.en",
+    "base": "Systran/faster-whisper-base",
+    "small.en": "Systran/faster-whisper-small.en",
+    "small": "Systran/faster-whisper-small",
+    "medium.en": "Systran/faster-whisper-medium.en",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v1": "Systran/faster-whisper-large-v1",
+    "large-v2": "Systran/faster-whisper-large-v2",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "distil-large-v2": "Systran/faster-distil-whisper-large-v2",
+    "distil-medium.en": "Systran/faster-distil-whisper-medium.en",
+    "distil-small.en": "Systran/faster-distil-whisper-small.en",
+    "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
+    "distil-large-v3.5": "distil-whisper/distil-large-v3.5-ct2",
+}
+
+
+def _hf_hub_cache_dir() -> Path:
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def is_stt_model_cached(model_id: str) -> bool:
+    """Return True if a faster-whisper model is already downloaded in the local HF cache or on disk."""
+    name = (model_id or "").strip()
+    if not name:
+        return False
+    local_path = Path(name).expanduser()
+    if local_path.exists():
+        return True
+    repo = _FASTER_WHISPER_REPOS.get(name, name if "/" in name else "")
+    if not repo:
+        return False
+    repo_dir = _hf_hub_cache_dir() / f"models--{repo.replace('/', '--')}" / "snapshots"
+    if not repo_dir.is_dir():
+        return False
+    try:
+        for snap in repo_dir.iterdir():
+            if snap.is_dir() and (snap / "model.bin").exists():
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _load_audio_16k_float32(audio_path: Path):

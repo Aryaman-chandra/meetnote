@@ -281,6 +281,12 @@ class ImportPathRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class SetSTTModelRequest(BaseModel):
+    model: str
+    language: str | None = "__UNSET__"
+    provider: str | None = None
+
+
 class ProviderInfo(BaseModel):
     name: str
     kind: str  # "stt", "diarization", "llm"

@@ -45,6 +45,7 @@ from meetnote.models import (
 from meetnote.pipeline import run_processing_pipeline
 from meetnote.platform import get_platform_backend
 from meetnote.providers import ProviderHub
+from meetnote.providers.stt import STT_MODEL_PRESETS, is_stt_model_cached
 from meetnote.storage import (
     MeetingStore,
     render_notes_markdown,
@@ -153,6 +154,79 @@ class MeetNoteService:
 
     def list_providers(self) -> list[ProviderInfo]:
         return self.providers.list_all(self.config)
+
+    def list_stt_models(self) -> dict[str, Any]:
+        """Return active STT model settings plus curated local presets with cache status."""
+        active_model = self.config.stt.model
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for preset in STT_MODEL_PRESETS:
+            mid = str(preset["id"])
+            seen.add(mid)
+            models.append(
+                {
+                    "id": mid,
+                    "label": preset["label"],
+                    "multilingual": bool(preset["multilingual"]),
+                    "size": preset["size"],
+                    "cached": is_stt_model_cached(mid),
+                    "active": mid == active_model,
+                }
+            )
+        if active_model and active_model not in seen:
+            models.insert(
+                0,
+                {
+                    "id": active_model,
+                    "label": f"{active_model} (Custom)",
+                    "multilingual": not active_model.endswith(".en"),
+                    "size": "custom",
+                    "cached": is_stt_model_cached(active_model),
+                    "active": True,
+                },
+            )
+        return {
+            "active_provider": self.config.stt.provider,
+            "active_model": active_model,
+            "active_language": self.config.stt.language,
+            "models": models,
+        }
+
+    def set_stt_model(
+        self,
+        model: str,
+        *,
+        language: str | None = "__UNSET__",
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """Switch the active STT model (and optionally language/provider) and persist to config."""
+        clean_model = (model or "").strip()
+        if not clean_model:
+            raise ValueError("STT model name cannot be empty")
+
+        cfg = self.config.model_copy(deep=True)
+        prev_model = cfg.stt.model
+        if provider is not None:
+            clean_provider = provider.strip()
+            if clean_provider not in self.providers.stt.names():
+                raise ValueError(
+                    f"Unknown STT provider '{clean_provider}'. Available: {', '.join(self.providers.stt.names())}"
+                )
+            cfg.stt.provider = clean_provider
+
+        cfg.stt.model = clean_model
+        if language != "__UNSET__":
+            norm = (language or "").strip().lower()
+            cfg.stt.language = None if norm in ("", "auto", "none") else norm
+        else:
+            if clean_model.endswith(".en"):
+                cfg.stt.language = "en"
+            elif prev_model.endswith(".en") and cfg.stt.language == "en":
+                # Switching from English-only to a multilingual model: unlock auto-detect for Hindi/Hinglish
+                cfg.stt.language = None
+
+        self.update_config(cfg)
+        return self.list_stt_models()
 
     def doctor(self) -> dict[str, Any]:
         info = get_platform_backend().doctor()

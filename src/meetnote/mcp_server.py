@@ -639,6 +639,35 @@ def create_mcp_server(service: MeetNoteService | None = None) -> MCPServer:
         )
         return data if isinstance(data, str) else json.dumps(data, indent=2)
 
+    @mcp.tool()
+    async def list_stt_models() -> str:
+        """List active STT model/language settings and local faster-whisper presets with cache status."""
+        data = await _daemon_or_local(
+            "GET",
+            "/api/stt/models",
+            lambda: bridge.local.list_stt_models(),
+        )
+        return json.dumps(data, indent=2)
+
+    @mcp.tool()
+    async def set_stt_model(
+        model: str,
+        language: str | None = None,
+        provider: str | None = None,
+    ) -> str:
+        """
+        Switch the default STT model (e.g. 'large-v3-turbo' for Hindi/Hinglish, 'base.en' for fast English).
+        Pass language='auto' for automatic language detection, 'hi' for Hindi, 'en' for English, or omit to auto-adjust.
+        """
+        lang_arg: str | None = "__UNSET__" if language is None else language
+        data = await _daemon_or_local(
+            "PUT",
+            "/api/stt/model",
+            lambda: bridge.local.set_stt_model(model, language=lang_arg, provider=provider),
+            json_body={"model": model, "language": lang_arg, "provider": provider},
+        )
+        return json.dumps(data, indent=2)
+
     # ------------------------------------------------------------------
     # MCP RESOURCES
     # ------------------------------------------------------------------

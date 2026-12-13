@@ -3,6 +3,7 @@
 const state = {
   config: null,
   providers: [],
+  sttModels: null,
   devices: [],
   meetings: [],
   recording: { is_recording: false, is_paused: false, elapsed_seconds: 0 },
@@ -619,14 +620,16 @@ function renderTranscript(segments) {
 
 /* ---------- Providers & Settings ---------- */
 async function loadProvidersAndConfig() {
-  const [cfg, providers, devices] = await Promise.all([
+  const [cfg, providers, devices, sttModels] = await Promise.all([
     api("/api/config"),
     api("/api/providers"),
     api("/api/devices"),
+    api("/api/stt/models").catch(() => null),
   ]);
   state.config = cfg;
   state.providers = providers;
   state.devices = devices;
+  state.sttModels = sttModels;
 
   const fillSelect = (el, kind, selected) => {
     el.innerHTML = providers
@@ -637,6 +640,74 @@ async function loadProvidersAndConfig() {
   fillSelect($("runSttSelect"), "stt", cfg.stt.provider);
   fillSelect($("runDiarSelect"), "diarization", cfg.diarization.provider);
   fillSelect($("runLlmSelect"), "llm", cfg.llm.provider);
+  renderSttModelControls();
+}
+
+function renderSttModelControls() {
+  const cfg = state.config;
+  if (!cfg) return;
+  const modelSel = $("runSttModelSelect");
+  const langSel = $("runLangSelect");
+  if (!modelSel || !langSel) return;
+
+  const presets = state.sttModels?.models || [
+    { id: cfg.stt.model, label: cfg.stt.model, cached: false, active: true },
+  ];
+  modelSel.innerHTML = presets
+    .map((m) => {
+      const tag = m.cached ? " ✓" : "";
+      const multi = m.multilingual ? " (Multi)" : " (EN)";
+      return `<option value="${esc(m.id)}" ${m.id === cfg.stt.model ? "selected" : ""}>${esc(m.id)}${multi}${tag}</option>`;
+    })
+    .join("");
+
+  const curLang = cfg.stt.language || "";
+  const langOpts = [
+    { value: "", label: "Auto (Hinglish/Any)" },
+    { value: "hi", label: "Hindi (hi)" },
+    { value: "en", label: "English (en)" },
+  ];
+  if (curLang && !langOpts.some((o) => o.value === curLang)) {
+    langOpts.push({ value: curLang, label: curLang });
+  }
+  langSel.innerHTML = langOpts
+    .map((o) => `<option value="${esc(o.value)}" ${o.value === curLang ? "selected" : ""}>${esc(o.label)}</option>`)
+    .join("");
+}
+
+async function onConsoleModelChange() {
+  const model = $("runSttModelSelect").value;
+  try {
+    const info = await api("/api/stt/model", {
+      method: "PUT",
+      body: JSON.stringify({ model }),
+    });
+    state.sttModels = info;
+    state.config = await api("/api/config");
+    renderSttModelControls();
+    const langDisp = info.active_language || "auto";
+    toast(`STT model → ${info.active_model} (${langDisp})`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function onConsoleLangChange() {
+  const model = $("runSttModelSelect").value || state.config?.stt?.model || "large-v3-turbo";
+  const langVal = $("runLangSelect").value;
+  try {
+    const info = await api("/api/stt/model", {
+      method: "PUT",
+      body: JSON.stringify({ model, language: langVal || "auto" }),
+    });
+    state.sttModels = info;
+    state.config = await api("/api/config");
+    renderSttModelControls();
+    const langDisp = info.active_language || "auto";
+    toast(`STT language → ${langDisp}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 function openSettingsModal() {
@@ -684,10 +755,18 @@ function openSettingsModal() {
     <label class="form-check"><input type="checkbox" id="cfgAutoProc" ${cfg.processing.auto_process_on_stop ? "checked" : ""} /> Auto-process immediately when stopping recording</label>
 
     <h3>Speech-to-Text (STT)</h3>
+    <datalist id="sttModelDatalist">
+      ${(state.sttModels?.models || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("")}
+    </datalist>
+    <datalist id="sttLangDatalist">
+      <option value="">Auto-detect (English / Hindi / Hinglish)</option>
+      <option value="hi">Hindi (hi)</option>
+      <option value="en">English (en)</option>
+    </datalist>
     <div class="form-grid">
       <div class="form-field full"><label>STT Provider</label><select id="cfgSttProvider">${sttOpts}</select></div>
-      <div class="form-field"><label>STT Model (e.g. base.en, small.en, whisper-large-v3-turbo)</label><input id="cfgSttModel" value="${esc(cfg.stt.model)}" /></div>
-      <div class="form-field"><label>Language (blank = auto)</label><input id="cfgSttLang" value="${esc(cfg.stt.language || "")}" /></div>
+      <div class="form-field"><label>STT Model (e.g. large-v3-turbo, small, base.en)</label><input id="cfgSttModel" list="sttModelDatalist" value="${esc(cfg.stt.model)}" /></div>
+      <div class="form-field"><label>Language (blank = auto / Hinglish, hi, en)</label><input id="cfgSttLang" list="sttLangDatalist" value="${esc(cfg.stt.language || "")}" /></div>
       <div class="form-field"><label>STT API Base URL (OpenAI / Groq / Local)</label><input id="cfgSttBase" value="${esc(cfg.stt.api_base_url)}" /></div>
       <div class="form-field"><label>STT API Key (or leave blank to use env var)</label><input id="cfgSttKey" type="password" value="${esc(cfg.stt.api_key)}" /></div>
     </div>
@@ -781,6 +860,8 @@ async function triggerProcess(skipLlm) {
   if (!state.selectedId) return;
   const payload = {
     stt_provider: $("runSttSelect").value,
+    stt_model: $("runSttModelSelect")?.value || undefined,
+    language: $("runLangSelect") ? $("runLangSelect").value : undefined,
     diarization_provider: $("runDiarSelect").value,
     llm_provider: skipLlm ? "none" : $("runLlmSelect").value,
     skip_llm: skipLlm,
@@ -897,6 +978,9 @@ function connectEvents() {
       }
     }
   });
+  es.addEventListener("config_updated", async () => {
+    await loadProvidersAndConfig();
+  });
   es.addEventListener("meeting_deleted", async (e) => {
     const { meeting_id } = JSON.parse(e.data);
     if (meeting_id === state.selectedId) {
@@ -929,6 +1013,8 @@ function initEvents() {
   $("refreshBtn").addEventListener("click", loadMeetings);
   $("settingsBtn").addEventListener("click", openSettingsModal);
   $("saveSettingsBtn").addEventListener("click", saveSettings);
+  $("runSttModelSelect").addEventListener("change", onConsoleModelChange);
+  $("runLangSelect").addEventListener("change", onConsoleLangChange);
   $("transcribeOnlyBtn").addEventListener("click", () => triggerProcess(true));
   $("processFullBtn").addEventListener("click", () => triggerProcess(false));
 

@@ -23,6 +23,7 @@ from meetnote.models import (
     ProcessRequest,
     RenameSpeakerRequest,
     SaveNotesRequest,
+    SetSTTModelRequest,
     StartRecordingRequest,
     StopRecordingRequest,
     UpdateMeetingRequest,
@@ -94,6 +95,21 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
     @app.get("/api/providers")
     async def list_providers() -> list[dict[str, Any]]:
         return [p.model_dump(mode="json") for p in svc.list_providers()]
+
+    @app.get("/api/stt/models")
+    async def list_stt_models() -> dict[str, Any]:
+        return svc.list_stt_models()
+
+    @app.put("/api/stt/model")
+    async def set_stt_model(req: SetSTTModelRequest) -> dict[str, Any]:
+        try:
+            return svc.set_stt_model(
+                req.model,
+                language=req.language,
+                provider=req.provider,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/doctor")
     async def doctor() -> dict[str, Any]:
