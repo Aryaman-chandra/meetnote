@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeetNote — Local Meeting Recorder & Notes</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.0b3-2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0b3-3" />
 </head>
 <body>
   <div class="app-shell">
@@ -171,12 +171,40 @@
 
           <!-- Transcript Panel -->
           <section id="transcriptPanel" class="tab-panel">
+            <!-- Interactive Multi-Speaker Swimlane Timeline -->
+            <div id="speakerTimelineCard" class="timeline-card hidden">
+              <div class="timeline-header">
+                <div class="timeline-title-group">
+                  <span class="timeline-title">Speaker Timelines</span>
+                  <span id="timelineSummary" class="timeline-summary muted"></span>
+                </div>
+                <div class="timeline-controls">
+                  <div class="seg-toggle" id="timelineZoomGroup" title="Timeline zoom level">
+                    <button class="seg-toggle-btn active" data-zoom="1">Fit</button>
+                    <button class="seg-toggle-btn" data-zoom="2">2×</button>
+                    <button class="seg-toggle-btn" data-zoom="4">4×</button>
+                    <button class="seg-toggle-btn" data-zoom="8">8×</button>
+                  </div>
+                  <button id="toggleTimelineBtn" class="btn btn-ghost btn-sm">Hide</button>
+                </div>
+              </div>
+              <div id="timelineBody" class="timeline-body"></div>
+              <div id="timelineTooltip" class="timeline-tooltip hidden"></div>
+            </div>
+
+            <!-- Speaker Quick-Filter Chips & Toolbar -->
+            <div id="speakerChipsBar" class="speaker-chips-bar"></div>
             <div class="transcript-toolbar">
-              <input id="transcriptFilterInput" type="search" placeholder="Filter transcript text..." />
-              <select id="speakerFilterSelect">
+              <input id="transcriptFilterInput" type="search" placeholder="Search transcript text..." />
+              <select id="speakerFilterSelect" class="hidden" aria-hidden="true">
                 <option value="">All speakers</option>
               </select>
-              <span class="hint">Click any timestamp to jump audio • Click a speaker badge to rename</span>
+              <div class="seg-toggle" id="transcriptViewGroup" title="Switch transcript layout">
+                <button class="seg-toggle-btn active" data-view="linear">Linear</button>
+                <button class="seg-toggle-btn" data-view="lanes">Speaker Lanes</button>
+                <button class="seg-toggle-btn" data-view="compact">Compact</button>
+              </div>
+              <span class="hint">Click timeline bar or timestamp to jump • Click ✎ or badge to rename speaker</span>
             </div>
             <div id="transcriptList" class="transcript-list"></div>
           </section>
@@ -234,6 +262,6 @@ bind = ALT SHIFT, M, exec, meetnote ui</pre>
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=0.2.0b3-2"></script>
+  <script src="/static/app.js?v=0.2.0b3-3"></script>
 </body>
 </html>

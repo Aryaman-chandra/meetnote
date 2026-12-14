@@ -12,7 +12,23 @@ const state = {
   selectedId: null,
   detail: null,
   activeTrack: "mixed",
+  transcriptView: "linear",
+  selectedSpeaker: "",
+  timelineZoom: 1,
+  timelineCollapsed: false,
+  timelineTotalDur: 0,
 };
+
+const SPEAKER_PALETTE = [
+  { fg: "#7eb0ff", bg: "rgba(91, 155, 255, 0.16)", border: "rgba(91, 155, 255, 0.45)", solid: "#5b9bff" },
+  { fg: "#5ce6a2", bg: "rgba(61, 214, 140, 0.16)", border: "rgba(61, 214, 140, 0.45)", solid: "#3dd68c" },
+  { fg: "#ffc35c", bg: "rgba(245, 166, 35, 0.16)", border: "rgba(245, 166, 35, 0.45)", solid: "#f5a623" },
+  { fg: "#cca6ff", bg: "rgba(183, 132, 255, 0.16)", border: "rgba(183, 132, 255, 0.45)", solid: "#b784ff" },
+  { fg: "#ff8da6", bg: "rgba(255, 107, 139, 0.16)", border: "rgba(255, 107, 139, 0.45)", solid: "#ff6b8b" },
+  { fg: "#63e6f2", bg: "rgba(56, 217, 232, 0.16)", border: "rgba(56, 217, 232, 0.45)", solid: "#38d9e8" },
+  { fg: "#bdf060", bg: "rgba(163, 230, 53, 0.16)", border: "rgba(163, 230, 53, 0.45)", solid: "#a3e635" },
+  { fg: "#ffad70", bg: "rgba(251, 146, 60, 0.16)", border: "rgba(251, 146, 60, 0.45)", solid: "#fb923c" },
+];
 
 const $ = (id) => document.getElementById(id);
 
@@ -557,19 +573,548 @@ function renderNotes(meeting, transcript, notes) {
   });
 }
 
+function highlightMatch(text, query) {
+  const safe = esc(text);
+  if (!query) return safe;
+  const escapedQ = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return safe.replace(new RegExp(`(${escapedQ})`, "gi"), `<mark class="search-mark">$1</mark>`);
+  } catch {
+    return safe;
+  }
+}
+
+function computeSpeakerMeta(segments) {
+  const stats = new Map();
+  for (const s of segments) {
+    let entry = stats.get(s.speaker);
+    if (!entry) {
+      entry = {
+        speaker: s.speaker,
+        isMic: s.track === "mic",
+        seconds: 0,
+        count: 0,
+        firstStart: s.start,
+      };
+      stats.set(s.speaker, entry);
+    }
+    if (s.track === "mic") entry.isMic = true;
+    const dur = Math.max(0.2, Math.min(Math.max(0, (s.end || s.start) - s.start), 180));
+    entry.seconds += dur;
+    entry.count += 1;
+  }
+
+  const ordered = [...stats.values()].sort((a, b) => {
+    if (a.isMic !== b.isMic) return a.isMic ? -1 : 1;
+    return b.seconds - a.seconds;
+  });
+
+  const totalSec = ordered.reduce((acc, x) => acc + x.seconds, 0) || 1;
+  let remoteIdx = 1;
+  const colorMap = new Map();
+  for (const item of ordered) {
+    item.share = Math.round((item.seconds / totalSec) * 100);
+    if (item.isMic) {
+      item.color = SPEAKER_PALETTE[0];
+    } else {
+      item.color = SPEAKER_PALETTE[remoteIdx % SPEAKER_PALETTE.length];
+      remoteIdx += 1;
+      if (remoteIdx % SPEAKER_PALETTE.length === 0) remoteIdx += 1;
+    }
+    colorMap.set(item.speaker, item.color);
+  }
+  return { ordered, colorMap };
+}
+
+function speakerStyleVars(color) {
+  return `--spk-fg:${color.fg};--spk-bg:${color.bg};--spk-border:${color.border};--spk-solid:${color.solid}`;
+}
+
+function annotateOverlaps(segments) {
+  let prevSpeaker = null;
+  let prevEnd = -1;
+  let maxOtherEnd = -1;
+  return segments.map((s) => {
+    let isOverlap = false;
+    if (prevSpeaker !== null && prevSpeaker !== s.speaker && s.start < prevEnd - 0.2) {
+      isOverlap = true;
+    } else if (prevSpeaker === s.speaker && s.start < maxOtherEnd - 0.2) {
+      isOverlap = true;
+    }
+    if (prevSpeaker !== null && prevSpeaker !== s.speaker) {
+      maxOtherEnd = Math.max(maxOtherEnd, prevEnd);
+    }
+    if ((s.end || s.start) > prevEnd || prevSpeaker !== s.speaker) {
+      prevSpeaker = s.speaker;
+      prevEnd = Math.max(s.end || s.start, s.start);
+    }
+    return { ...s, _overlap: isOverlap };
+  });
+}
+
+function buildTimelineClusters(speakerSegs, mergeGapSec) {
+  const clusters = [];
+  for (const s of speakerSegs) {
+    const segEnd = Math.max(s.end || s.start, s.start + 0.35);
+    const last = clusters[clusters.length - 1];
+    if (last && s.start - last.end <= mergeGapSec) {
+      last.end = Math.max(last.end, segEnd);
+      last.count += 1;
+      if (last.preview.length < 130) {
+        last.preview = `${last.preview} ${s.text}`.trim().slice(0, 140);
+      }
+    } else {
+      clusters.push({
+        start: s.start,
+        end: segEnd,
+        count: 1,
+        speaker: s.speaker,
+        preview: (s.text || "").slice(0, 140),
+      });
+    }
+  }
+  return clusters;
+}
+
+async function renameSpeakerPrompt(oldLabel) {
+  const newLabel = prompt(`Rename speaker "${oldLabel}" across this meeting to:`, oldLabel);
+  if (!newLabel || newLabel.trim() === oldLabel) return;
+  try {
+    state.detail = await api(`/api/meetings/${state.selectedId}/speakers/rename`, {
+      method: "POST",
+      body: JSON.stringify({ old_label: oldLabel, new_label: newLabel.trim() }),
+    });
+    if (state.selectedSpeaker === oldLabel) {
+      state.selectedSpeaker = newLabel.trim();
+    }
+    renderMeetingDetail();
+    toast(`Renamed "${oldLabel}" → "${newLabel.trim()}"`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function jumpToTranscriptTime(sec, speaker = null) {
+  seekAudio(sec);
+  const candidates = [...document.querySelectorAll("#transcriptList [data-seg-start]")];
+  if (!candidates.length) return;
+  let best = null;
+  let bestDist = Infinity;
+  for (const el of candidates) {
+    const st = parseFloat(el.dataset.segStart);
+    const spk = el.dataset.segSpeaker || "";
+    const dist = Math.abs(st - sec) + (speaker && spk !== speaker ? 1.5 : 0);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = el;
+    }
+  }
+  if (best) {
+    best.scrollIntoView({ behavior: "smooth", block: "center" });
+    best.classList.remove("jump-flash");
+    void best.offsetWidth;
+    best.classList.add("jump-flash");
+  }
+}
+
+function updateTimelinePlayhead(currentTime) {
+  const dur = state.timelineTotalDur;
+  if (!dur || dur <= 0) return;
+  const pct = Math.max(0, Math.min(100, (currentTime / dur) * 100));
+  document.querySelectorAll(".timeline-playhead").forEach((el) => {
+    el.style.left = `${pct.toFixed(3)}%`;
+  });
+}
+
+function renderSpeakerTimeline(segments, meta) {
+  const card = $("speakerTimelineCard");
+  const body = $("timelineBody");
+  if (!segments.length || !meta.ordered.length) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+
+  const meetingDur = Number(state.detail?.meeting?.duration_seconds || 0);
+  const maxSegEnd = segments.reduce((m, s) => Math.max(m, s.end || s.start), 0);
+  const totalDur = Math.max(meetingDur, maxSegEnd, 1);
+  state.timelineTotalDur = totalDur;
+
+  const zoom = state.timelineZoom || 1;
+  const mergeGap = zoom >= 8 ? 0.15 : zoom >= 4 ? 0.35 : zoom >= 2 ? 0.8 : 1.5;
+
+  $("timelineSummary").textContent = `${meta.ordered.length} speaker${meta.ordered.length === 1 ? "" : "s"} • ${fmtTime(totalDur)} • ${segments.length} segments`;
+  $("toggleTimelineBtn").textContent = state.timelineCollapsed ? "Show" : "Hide";
+  body.classList.toggle("hidden", state.timelineCollapsed);
+  if (state.timelineCollapsed) return;
+
+  // Build evenly spaced time ruler ticks
+  const tickCount = Math.min(24, Math.max(5, Math.round(6 * zoom)));
+  let ticksHtml = "";
+  for (let i = 0; i <= tickCount; i += 1) {
+    const frac = i / tickCount;
+    const t = frac * totalDur;
+    const alignCls = i === 0 ? "tick-start" : i === tickCount ? "tick-end" : "";
+    ticksHtml += `<span class="timeline-tick ${alignCls}" style="left:${(frac * 100).toFixed(2)}%">${fmtTime(t)}</span>`;
+  }
+
+  // Bookmarks overlay pins
+  const bookmarks = state.detail?.meeting?.bookmarks || [];
+  const bmPinsHtml = bookmarks
+    .map((bm) => {
+      const pct = Math.max(0, Math.min(100, (Number(bm.timestamp_seconds || 0) / totalDur) * 100));
+      const title = bm.label ? `★ ${fmtTime(bm.timestamp_seconds)} — ${bm.label}` : `★ Bookmark at ${fmtTime(bm.timestamp_seconds)}`;
+      return `<button class="timeline-bm-pin" style="left:${pct.toFixed(3)}%" data-seek="${bm.timestamp_seconds}" title="${esc(title)}">★</button>`;
+    })
+    .join("");
+
+  const curTime = $("audioPlayer")?.currentTime || 0;
+  const playPct = Math.max(0, Math.min(100, (curTime / totalDur) * 100));
+
+  // Build separate horizontal lane per diarized speaker
+  const segsBySpeaker = new Map();
+  for (const s of segments) {
+    if (!segsBySpeaker.has(s.speaker)) segsBySpeaker.set(s.speaker, []);
+    segsBySpeaker.get(s.speaker).push(s);
+  }
+
+  const labelsHtml = meta.ordered
+    .map((item) => {
+      const isSelected = state.selectedSpeaker === item.speaker;
+      const isDimmed = state.selectedSpeaker && !isSelected;
+      return `
+        <div class="timeline-lane-label ${isSelected ? "selected" : ""} ${isDimmed ? "dimmed" : ""}" style="${speakerStyleVars(item.color)}">
+          <button class="timeline-spk-toggle" data-filter-speaker="${esc(item.speaker)}" title="Click to filter by ${esc(item.speaker)}">
+            <span class="spk-dot"></span>
+            <span class="timeline-spk-name">${esc(item.speaker)}</span>
+            <span class="timeline-spk-share">${item.share}%</span>
+          </button>
+          <button class="timeline-spk-rename" data-rename-speaker="${esc(item.speaker)}" title="Rename ${esc(item.speaker)}">✎</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  const lanesHtml = meta.ordered
+    .map((item) => {
+      const clusters = buildTimelineClusters(segsBySpeaker.get(item.speaker) || [], mergeGap);
+      const isDimmed = state.selectedSpeaker && state.selectedSpeaker !== item.speaker;
+      const bars = clusters
+        .map((c) => {
+          const left = (c.start / totalDur) * 100;
+          const width = Math.max(((c.end - c.start) / totalDur) * 100, 0.25);
+          return `<div class="timeline-bar" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%" data-bar-start="${c.start}" data-bar-end="${c.end}" data-bar-speaker="${esc(c.speaker)}" data-bar-preview="${esc(c.preview)}"></div>`;
+        })
+        .join("");
+      return `<div class="timeline-lane-track ${isDimmed ? "dimmed" : ""}" style="${speakerStyleVars(item.color)}" data-lane-speaker="${esc(item.speaker)}">${bars}</div>`;
+    })
+    .join("");
+
+  body.innerHTML = `
+    <div class="timeline-grid">
+      <div class="timeline-left-col">
+        <div class="timeline-corner">Speaker</div>
+        ${labelsHtml}
+      </div>
+      <div class="timeline-scroll" id="timelineScroll">
+        <div class="timeline-canvas" style="width:${zoom * 100}%" data-total-dur="${totalDur}">
+          <div class="timeline-ruler" id="timelineRuler">${ticksHtml}${bmPinsHtml}</div>
+          <div class="timeline-tracks-wrap">
+            ${lanesHtml}
+            <div class="timeline-playhead" style="left:${playPct.toFixed(3)}%"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Wire speaker filter & rename in left column
+  body.querySelectorAll("[data-filter-speaker]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const spk = btn.dataset.filterSpeaker;
+      state.selectedSpeaker = state.selectedSpeaker === spk ? "" : spk;
+      $("speakerFilterSelect").value = state.selectedSpeaker;
+      if (state.detail) renderTranscript(state.detail.transcript);
+    });
+  });
+  body.querySelectorAll("[data-rename-speaker]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      renameSpeakerPrompt(btn.dataset.renameSpeaker);
+    });
+  });
+  body.querySelectorAll(".timeline-bm-pin").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      jumpToTranscriptTime(parseFloat(btn.dataset.seek));
+    });
+  });
+
+  // Click ruler or empty lane area to seek proportionally
+  const canvas = body.querySelector(".timeline-canvas");
+  const tooltip = $("timelineTooltip");
+
+  canvas.addEventListener("click", (e) => {
+    const bar = e.target.closest(".timeline-bar");
+    if (bar) {
+      const start = parseFloat(bar.dataset.barStart);
+      jumpToTranscriptTime(start, bar.dataset.barSpeaker);
+      return;
+    }
+    if (e.target.closest(".timeline-bm-pin")) return;
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    jumpToTranscriptTime(frac * totalDur);
+  });
+
+  // Rich hover tooltip for timeline bars
+  canvas.addEventListener("mousemove", (e) => {
+    const bar = e.target.closest(".timeline-bar");
+    if (!bar) {
+      tooltip.classList.add("hidden");
+      return;
+    }
+    const spk = bar.dataset.barSpeaker;
+    const start = parseFloat(bar.dataset.barStart);
+    const end = parseFloat(bar.dataset.barEnd);
+    const preview = bar.dataset.barPreview || "";
+    const color = meta.colorMap.get(spk) || SPEAKER_PALETTE[0];
+    tooltip.innerHTML = `
+      <div class="tt-head" style="${speakerStyleVars(color)}">
+        <span class="spk-dot"></span>
+        <strong>${esc(spk)}</strong>
+        <span class="tt-time">${fmtTime(start)} – ${fmtTime(end)}</span>
+      </div>
+      ${preview ? `<div class="tt-text">${esc(preview)}${preview.length >= 138 ? "…" : ""}</div>` : ""}
+    `;
+    tooltip.classList.remove("hidden");
+    const cardRect = card.getBoundingClientRect();
+    const x = Math.min(cardRect.width - 280, Math.max(12, e.clientX - cardRect.left + 12));
+    const y = Math.max(8, e.clientY - cardRect.top - tooltip.offsetHeight - 12);
+    tooltip.style.left = `${x}px`;
+    tooltip.style.top = `${y}px`;
+  });
+  canvas.addEventListener("mouseleave", () => {
+    tooltip.classList.add("hidden");
+  });
+}
+
+function renderSpeakerChips(segments, meta) {
+  const bar = $("speakerChipsBar");
+  if (!segments.length) {
+    bar.innerHTML = "";
+    return;
+  }
+  const allActive = !state.selectedSpeaker;
+  const chips = [
+    `<button class="speaker-chip ${allActive ? "active" : ""}" data-chip-speaker="">All Speakers <span class="chip-meta">${segments.length}</span></button>`,
+    ...meta.ordered.map((item) => {
+      const active = state.selectedSpeaker === item.speaker;
+      return `
+        <button class="speaker-chip ${active ? "active" : ""}" style="${speakerStyleVars(item.color)}" data-chip-speaker="${esc(item.speaker)}" title="${item.count} segments (${fmtTime(item.seconds)}) — click to filter">
+          <span class="spk-dot"></span>
+          <span>${esc(item.speaker)}</span>
+          <span class="chip-meta">${item.share}%</span>
+        </button>
+      `;
+    }),
+  ];
+  bar.innerHTML = chips.join("");
+  bar.querySelectorAll("[data-chip-speaker]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedSpeaker = btn.dataset.chipSpeaker;
+      $("speakerFilterSelect").value = state.selectedSpeaker;
+      if (state.detail) renderTranscript(state.detail.transcript);
+    });
+  });
+}
+
+function groupConsecutiveTurns(segments, maxGapSec = 12) {
+  const turns = [];
+  for (const s of segments) {
+    const last = turns[turns.length - 1];
+    if (last && last.speaker === s.speaker && s.start - last.end <= maxGapSec) {
+      last.segments.push(s);
+      last.end = Math.max(last.end, s.end || s.start);
+      if (s._overlap) last.hasOverlap = true;
+    } else {
+      turns.push({
+        speaker: s.speaker,
+        track: s.track,
+        start: s.start,
+        end: Math.max(s.end || s.start, s.start),
+        hasOverlap: Boolean(s._overlap),
+        segments: [s],
+      });
+    }
+  }
+  return turns;
+}
+
+function renderLinearTranscript(filtered, meta, filterText) {
+  const turns = groupConsecutiveTurns(filtered);
+  return `
+    <div class="linear-feed">
+      ${turns
+        .map((turn) => {
+          const color = meta.colorMap.get(turn.speaker) || SPEAKER_PALETTE[0];
+          const range = turn.segments.length > 1 ? `${fmtTime(turn.start)} – ${fmtTime(turn.end)}` : fmtTime(turn.start);
+          const segHtml = turn.segments
+            .map(
+              (s) => `
+              <div class="turn-seg" data-seg-start="${s.start}" data-seg-end="${s.end || s.start}" data-seg-speaker="${esc(s.speaker)}">
+                <button class="ts-inline" data-seek="${s.start}" title="Jump to ${fmtTime(s.start)}">${fmtTime(s.start)}</button>
+                <span class="turn-seg-text">${highlightMatch(s.text, filterText)}</span>
+              </div>`
+            )
+            .join("");
+          return `
+            <article class="turn-card" style="${speakerStyleVars(color)}">
+              <div class="turn-head">
+                <button class="speaker-badge speaker-colored" data-speaker="${esc(turn.speaker)}" title="Click to rename speaker">${esc(turn.speaker)}</button>
+                <button class="ts-pill" data-seek="${turn.start}">${range}</button>
+                ${turn.hasOverlap ? `<span class="overlap-pill" title="Overlaps with another speaker">⇄ overlap</span>` : ""}
+              </div>
+              <div class="turn-body">${segHtml}</div>
+            </article>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function renderLanesTranscript(filtered, meta, filterText) {
+  const speakers = state.selectedSpeaker
+    ? meta.ordered.filter((m) => m.speaker === state.selectedSpeaker)
+    : meta.ordered;
+  const turns = groupConsecutiveTurns(filtered, 8);
+
+  // Align chronological turns into rows: simultaneous overlapping turns by different
+  // speakers share the exact same time row in their respective columns!
+  const rows = [];
+  for (const turn of turns) {
+    const lastRow = rows[rows.length - 1];
+    const canShareRow =
+      lastRow &&
+      !lastRow.cells.has(turn.speaker) &&
+      turn.start < lastRow.end - 0.15;
+    if (canShareRow) {
+      lastRow.cells.set(turn.speaker, turn);
+      lastRow.end = Math.max(lastRow.end, turn.end);
+      lastRow.isOverlapRow = true;
+    } else {
+      const cells = new Map();
+      cells.set(turn.speaker, turn);
+      rows.push({
+        start: turn.start,
+        end: turn.end,
+        isOverlapRow: false,
+        cells,
+      });
+    }
+  }
+
+  const colTemplate = `74px repeat(${speakers.length}, minmax(210px, 1fr))`;
+
+  const headerCells = speakers
+    .map((item) => {
+      return `
+        <div class="lanes-col-head" style="${speakerStyleVars(item.color)}">
+          <span class="spk-dot"></span>
+          <span class="lanes-col-name">${esc(item.speaker)}</span>
+          <span class="lanes-col-pct">${item.share}%</span>
+          <button class="timeline-spk-rename" data-speaker="${esc(item.speaker)}" title="Rename ${esc(item.speaker)}">✎</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  const bodyRows = rows
+    .map((row) => {
+      const cellsHtml = speakers
+        .map((item) => {
+          const turn = row.cells.get(item.speaker);
+          if (!turn) {
+            return `<div class="lane-cell lane-cell-empty"></div>`;
+          }
+          const segHtml = turn.segments
+            .map(
+              (s) => `
+              <div class="lane-seg" data-seg-start="${s.start}" data-seg-end="${s.end || s.start}" data-seg-speaker="${esc(s.speaker)}">
+                <button class="ts-inline" data-seek="${s.start}">${fmtTime(s.start)}</button>
+                <span>${highlightMatch(s.text, filterText)}</span>
+              </div>`
+            )
+            .join("");
+          return `
+            <div class="lane-cell" style="${speakerStyleVars(item.color)}">
+              <div class="lane-bubble">${segHtml}</div>
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="lanes-row ${row.isOverlapRow ? "lanes-row-overlap" : ""}" style="grid-template-columns:${colTemplate}">
+          <div class="lanes-time-cell">
+            <button class="ts-pill" data-seek="${row.start}">${fmtTime(row.start)}</button>
+            ${row.isOverlapRow ? `<span class="overlap-mini" title="Simultaneous speech">⇄</span>` : ""}
+          </div>
+          ${cellsHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="lanes-wrap">
+      <div class="lanes-header" style="grid-template-columns:${colTemplate}">
+        <div class="lanes-time-head">Time</div>
+        ${headerCells}
+      </div>
+      <div class="lanes-body">${bodyRows}</div>
+    </div>
+  `;
+}
+
+function renderCompactTranscript(filtered, meta, filterText) {
+  return filtered
+    .map((s) => {
+      const color = meta.colorMap.get(s.speaker) || SPEAKER_PALETTE[0];
+      return `
+        <div class="seg-row" style="${speakerStyleVars(color)}" data-seg-start="${s.start}" data-seg-end="${s.end || s.start}" data-seg-speaker="${esc(s.speaker)}">
+          <button class="ts-pill" data-seek="${s.start}">${fmtTime(s.start)}</button>
+          <button class="speaker-badge speaker-colored" data-speaker="${esc(s.speaker)}" title="Click to rename speaker">${esc(s.speaker)}</button>
+          <div class="seg-text">${highlightMatch(s.text, filterText)}</div>
+          ${s._overlap ? `<span class="overlap-pill">⇄</span>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+}
+
 function renderTranscript(segments) {
   $("segCountBadge").textContent = String(segments.length);
+  const annotated = annotateOverlaps(segments);
+  const meta = computeSpeakerMeta(annotated);
+
+  const speakers = meta.ordered.map((m) => m.speaker);
+  if (state.selectedSpeaker && !speakers.includes(state.selectedSpeaker)) {
+    state.selectedSpeaker = "";
+  }
   const spkSelect = $("speakerFilterSelect");
-  const prevSpk = spkSelect.value;
-  const speakers = [...new Set(segments.map((s) => s.speaker))];
   spkSelect.innerHTML = `<option value="">All speakers (${speakers.length})</option>` +
     speakers.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
-  spkSelect.value = speakers.includes(prevSpk) ? prevSpk : "";
+  spkSelect.value = state.selectedSpeaker;
+
+  renderSpeakerTimeline(annotated, meta);
+  renderSpeakerChips(annotated, meta);
 
   const filterText = $("transcriptFilterInput").value.trim().toLowerCase();
-  const filterSpk = spkSelect.value;
+  const filterSpk = state.selectedSpeaker;
 
-  const filtered = segments.filter((s) => {
+  const filtered = annotated.filter((s) => {
     if (filterSpk && s.speaker !== filterSpk) return false;
     if (filterText && !s.text.toLowerCase().includes(filterText) && !s.speaker.toLowerCase().includes(filterText)) {
       return false;
@@ -579,42 +1124,23 @@ function renderTranscript(segments) {
 
   const list = $("transcriptList");
   if (!filtered.length) {
-    list.innerHTML = `<div class="muted">No transcript segments yet.</div>`;
+    list.innerHTML = `<div class="muted" style="padding:12px 4px">${segments.length ? "No segments match your filter." : "No transcript segments yet."}</div>`;
     return;
   }
 
-  list.innerHTML = filtered
-    .map((s) => {
-      const cls = s.track === "mic" ? "speaker-me" : "speaker-remote";
-      return `
-        <div class="seg-row" data-start="${s.start}" data-end="${s.end}">
-          <button class="ts-pill" data-seek="${s.start}">${fmtTime(s.start)}</button>
-          <button class="speaker-badge ${cls}" data-speaker="${esc(s.speaker)}" title="Click to rename speaker">${esc(s.speaker)}</button>
-          <div class="seg-text">${esc(s.text)}</div>
-        </div>
-      `;
-    })
-    .join("");
+  if (state.transcriptView === "lanes") {
+    list.innerHTML = renderLanesTranscript(filtered, meta, filterText);
+  } else if (state.transcriptView === "compact") {
+    list.innerHTML = renderCompactTranscript(filtered, meta, filterText);
+  } else {
+    list.innerHTML = renderLinearTranscript(filtered, meta, filterText);
+  }
 
   list.querySelectorAll("[data-seek]").forEach((btn) => {
     btn.addEventListener("click", () => seekAudio(parseFloat(btn.dataset.seek)));
   });
   list.querySelectorAll("[data-speaker]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const oldLabel = btn.dataset.speaker;
-      const newLabel = prompt(`Rename speaker "${oldLabel}" across this meeting to:`, oldLabel);
-      if (!newLabel || newLabel.trim() === oldLabel) return;
-      try {
-        state.detail = await api(`/api/meetings/${state.selectedId}/speakers/rename`, {
-          method: "POST",
-          body: JSON.stringify({ old_label: oldLabel, new_label: newLabel.trim() }),
-        });
-        renderMeetingDetail();
-        toast(`Renamed "${oldLabel}" → "${newLabel.trim()}"`);
-      } catch (err) {
-        toast(err.message, true);
-      }
-    });
+    btn.addEventListener("click", () => renameSpeakerPrompt(btn.dataset.speaker));
   });
 }
 
@@ -1085,16 +1611,46 @@ function initEvents() {
     if (state.detail) renderTranscript(state.detail.transcript);
   });
   $("speakerFilterSelect").addEventListener("change", () => {
+    state.selectedSpeaker = $("speakerFilterSelect").value;
     if (state.detail) renderTranscript(state.detail.transcript);
   });
 
-  // Highlight active transcript line as audio plays
+  // Transcript view mode switcher (Linear / Speaker Lanes / Compact)
+  $("transcriptViewGroup").querySelectorAll("[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.transcriptView = btn.dataset.view;
+      $("transcriptViewGroup").querySelectorAll("[data-view]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.view === state.transcriptView);
+      });
+      if (state.detail) renderTranscript(state.detail.transcript);
+    });
+  });
+
+  // Timeline zoom controls
+  $("timelineZoomGroup").querySelectorAll("[data-zoom]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.timelineZoom = parseInt(btn.dataset.zoom, 10) || 1;
+      $("timelineZoomGroup").querySelectorAll("[data-zoom]").forEach((b) => {
+        b.classList.toggle("active", parseInt(b.dataset.zoom, 10) === state.timelineZoom);
+      });
+      if (state.detail) renderTranscript(state.detail.transcript);
+    });
+  });
+
+  // Collapse / expand swimlane timeline
+  $("toggleTimelineBtn").addEventListener("click", () => {
+    state.timelineCollapsed = !state.timelineCollapsed;
+    if (state.detail) renderTranscript(state.detail.transcript);
+  });
+
+  // Highlight active transcript segment + move timeline playhead as audio plays
   $("audioPlayer").addEventListener("timeupdate", () => {
     const t = $("audioPlayer").currentTime;
-    document.querySelectorAll(".seg-row").forEach((row) => {
-      const s = parseFloat(row.dataset.start);
-      const e = parseFloat(row.dataset.end);
-      row.classList.toggle("playing", t >= s && t <= e + 0.25);
+    updateTimelinePlayhead(t);
+    document.querySelectorAll("#transcriptList [data-seg-start]").forEach((el) => {
+      const s = parseFloat(el.dataset.segStart);
+      const e = parseFloat(el.dataset.segEnd);
+      el.classList.toggle("playing", t >= s && t <= e + 0.25);
     });
   });
 
