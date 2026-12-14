@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeetNote — Local Meeting Recorder & Notes</title>
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0b3-3" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">MeetNote</span>
+        <span class="badge badge-muted">Local • Dual-Track • MCP</span>
+      </div>
+
+      <div class="record-bar">
+        <span id="meetingDetectedBadge" class="badge badge-recorded hidden"></span>
+        <input id="newTitleInput" type="text" placeholder="Optional meeting title..." class="input-compact" />
+        <div id="recIndicator" class="rec-indicator hidden">
+          <span class="pulse-dot"></span>
+          <span id="recTimer">00:00</span>
+        </div>
+        <button id="recMarkBtn" class="btn btn-bookmark hidden" title="Bookmark current moment">★ Mark</button>
+        <button id="recPauseBtn" class="btn btn-secondary hidden" title="Pause or resume recording">⏸ Pause</button>
+        <button id="recToggleBtn" class="btn btn-record">● Start Recording</button>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="mcpHelpBtn" class="btn btn-ghost">MCP & Hotkeys</button>
+        <button id="settingsBtn" class="btn btn-ghost">Settings</button>
+      </div>
+    </header>
+
+    <!-- Meeting Detected Confirmation Banner -->
+    <div id="meetingPromptBanner" class="meeting-prompt-banner hidden">
+      <div class="prompt-text">
+        <span class="prompt-dot"></span>
+        <strong id="promptBannerTitle">Are you in a meeting?</strong>
+        <span id="promptBannerBody" class="muted"></span>
+      </div>
+      <div class="prompt-actions">
+        <button id="promptConfirmBtn" class="btn btn-record">● Record Notes</button>
+        <button id="promptDismissBtn" class="btn btn-ghost">Not Now</button>
+      </div>
+    </div>
+
+    <!-- Meeting Ended Stop-Confirmation Banner -->
+    <div id="meetingEndBanner" class="meeting-prompt-banner hidden">
+      <div class="prompt-text">
+        <span class="prompt-dot"></span>
+        <strong>Meeting ended — stop recording?</strong>
+        <span id="endBannerBody" class="muted"></span>
+      </div>
+      <div class="prompt-actions">
+        <button id="endStopBtn" class="btn btn-record">■ Stop &amp; Save</button>
+        <button id="endKeepBtn" class="btn btn-ghost">Keep Recording</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <div class="search-box">
+          <input id="globalSearchInput" type="search" placeholder="Search transcripts & decisions..." />
+        </div>
+        <div id="searchResultsPanel" class="search-results hidden"></div>
+        <div class="sidebar-header">
+          <span>Meetings</span>
+          <div class="sidebar-header-actions">
+            <button id="importAudioBtn" class="btn-import" title="Import external audio or video file">↑ Import</button>
+            <input id="importFileInput" type="file" accept="audio/*,video/*" class="hidden" />
+            <button id="refreshBtn" class="btn-icon" title="Refresh">↻</button>
+          </div>
+        </div>
+        <div id="meetingsList" class="meetings-list"></div>
+      </aside>
+
+      <!-- Main Detail View -->
+      <main class="main-pane">
+        <div id="emptyState" class="empty-state">
+          <h2>Ready to capture your next meeting</h2>
+          <p>Press your Hyprland keybinding (<code>meetnote toggle</code>) or click <strong>Start Recording</strong> above. MeetNote captures both your microphone and system speaker output simultaneously so it works across Zoom, Google Meet, Teams, Discord, and browser calls.</p>
+          <div class="empty-cards">
+            <div class="card">
+              <h3>1. Dual-Track Capture</h3>
+              <p>Records <code>mic.wav</code> ("Me") and <code>system.wav</code> ("Remote") with zero cloud upload.</p>
+            </div>
+            <div class="card">
+              <h3>2. Exact Timestamped STT</h3>
+              <p>Runs local CPU-optimized <code>faster-whisper</code>, <code>whisper.cpp</code>, or any OpenAI-compatible API.</p>
+            </div>
+            <div class="card">
+              <h3>3. Connect Any LLM Agent (MCP)</h3>
+              <p>No LLM keys needed—hook Claude Code, Cursor, Antigravity, or Gemini CLI via <code>meetnote mcp</code> to analyze transcripts and save notes right back here.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="meetingView" class="meeting-view hidden">
+          <!-- Meeting Header -->
+          <div class="meeting-header">
+            <div class="meeting-title-wrap">
+              <input id="meetingTitleInput" class="meeting-title-input" type="text" />
+              <div id="meetingMeta" class="meeting-meta"></div>
+            </div>
+            <div class="meeting-header-actions">
+              <button id="exportBundleBtn" class="btn btn-secondary" title="Download compact .meetnote.zip (1 speech Opus audio + summary + playable transcript + offline player)">Export Bundle (.zip)</button>
+              <button id="exportHtmlBtn" class="btn btn-ghost" title="Download single self-contained offline playable HTML file">Offline HTML</button>
+              <button id="publishHubBtn" class="btn btn-primary" title="Publish compact bundle directly to your MeetNote Web Hub">Publish to Web</button>
+              <button id="exportMdBtn" class="btn btn-ghost">MD</button>
+              <button id="exportSrtBtn" class="btn btn-ghost">SRT</button>
+              <button id="deleteMeetingBtn" class="btn btn-danger-ghost">Delete</button>
+            </div>
+          </div>
+
+          <!-- Audio Player & Track Switcher -->
+          <div class="audio-bar">
+            <div class="track-tabs">
+              <button class="track-btn active" data-track="mixed">Mixed</button>
+              <button class="track-btn" data-track="mic">Mic (Me)</button>
+              <button class="track-btn" data-track="system">Speaker (Remote)</button>
+            </div>
+            <audio id="audioPlayer" controls preload="metadata"></audio>
+          </div>
+
+          <!-- Bookmarks Bar -->
+          <div id="bookmarksBar" class="bookmarks-bar">
+            <span class="bookmarks-label">★ Bookmarks</span>
+            <div id="bookmarksList" class="bookmarks-list"></div>
+            <div class="bookmark-add-form">
+              <input id="bookmarkLabelInput" type="text" placeholder="Add bookmark at playhead..." class="input-bookmark" />
+              <button id="addBookmarkBtn" class="btn btn-secondary btn-sm">★ Add</button>
+            </div>
+          </div>
+
+          <!-- Processing Controls -->
+          <div class="process-bar">
+            <div class="process-controls">
+              <label>STT
+                <select id="runSttSelect"></select>
+              </label>
+              <label>Model
+                <select id="runSttModelSelect" title="Switch active STT model"></select>
+              </label>
+              <label>Lang
+                <select id="runLangSelect" title="Language (Auto handles English, Hindi & Hinglish)"></select>
+              </label>
+              <label>Diarize
+                <select id="runDiarSelect"></select>
+              </label>
+              <label>LLM
+                <select id="runLlmSelect"></select>
+              </label>
+              <button id="transcribeOnlyBtn" class="btn btn-secondary">Transcribe Only (MCP)</button>
+              <button id="processFullBtn" class="btn btn-primary">Process Meeting</button>
+              <button id="cancelProcessBtn" class="btn btn-danger-ghost hidden" title="Stop active transcription or processing job">■ Stop Processing</button>
+            </div>
+            <div id="progressWrap" class="progress-wrap hidden">
+              <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+              <span id="progressText" class="progress-text"></span>
+            </div>
+          </div>
+
+          <!-- View Tabs -->
+          <div class="content-tabs">
+            <button class="tab-btn active" data-tab="notes">Detailed Notes & Decisions</button>
+            <button class="tab-btn" data-tab="transcript">Verbatim Transcript (<span id="segCountBadge">0</span>)</button>
+          </div>
+
+          <!-- Notes Panel -->
+          <section id="notesPanel" class="tab-panel active"></section>
+
+          <!-- Transcript Panel -->
+          <section id="transcriptPanel" class="tab-panel">
+            <!-- Interactive Multi-Speaker Swimlane Timeline -->
+            <div id="speakerTimelineCard" class="timeline-card hidden">
+              <div class="timeline-header">
+                <div class="timeline-title-group">
+                  <span class="timeline-title">Speaker Timelines</span>
+                  <span id="timelineSummary" class="timeline-summary muted"></span>
+                </div>
+                <div class="timeline-controls">
+                  <div class="seg-toggle" id="timelineZoomGroup" title="Timeline zoom level">
+                    <button class="seg-toggle-btn active" data-zoom="1">Fit</button>
+                    <button class="seg-toggle-btn" data-zoom="2">2×</button>
+                    <button class="seg-toggle-btn" data-zoom="4">4×</button>
+                    <button class="seg-toggle-btn" data-zoom="8">8×</button>
+                  </div>
+                  <button id="toggleTimelineBtn" class="btn btn-ghost btn-sm">Hide</button>
+                </div>
+              </div>
+              <div id="timelineBody" class="timeline-body"></div>
+              <div id="timelineTooltip" class="timeline-tooltip hidden"></div>
+            </div>
+
+            <!-- Speaker Quick-Filter Chips & Toolbar -->
+            <div id="speakerChipsBar" class="speaker-chips-bar"></div>
+            <div class="transcript-toolbar">
+              <input id="transcriptFilterInput" type="search" placeholder="Search transcript text..." />
+              <select id="speakerFilterSelect" class="hidden" aria-hidden="true">
+                <option value="">All speakers</option>
+              </select>
+              <div class="seg-toggle" id="transcriptViewGroup" title="Switch transcript layout">
+                <button class="seg-toggle-btn active" data-view="linear">Linear</button>
+                <button class="seg-toggle-btn" data-view="lanes">Speaker Lanes</button>
+                <button class="seg-toggle-btn" data-view="compact">Compact</button>
+              </div>
+              <span class="hint">Click timeline bar or timestamp to jump • Click ✎ or badge to rename speaker</span>
+            </div>
+            <div id="transcriptList" class="transcript-list"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2>Settings & Pluggable Providers</h2>
+        <button class="btn-icon close-modal" data-close="settingsModal">✕</button>
+      </div>
+      <div id="settingsBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost close-modal" data-close="settingsModal">Cancel</button>
+        <button id="saveSettingsBtn" class="btn btn-primary">Save Configuration</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP & Hyprland Modal -->
+  <div id="mcpModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2>Connect Any LLM Agent (MCP) & Hyprland Hotkeys</h2>
+        <button class="btn-icon close-modal" data-close="mcpModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <h3>1. Connect Any MCP Agent (Zero LLM API Keys in MeetNote)</h3>
+        <p class="muted">Add MeetNote as a stdio MCP server in Claude Code, Cursor, Antigravity, Gemini CLI, or Claude Desktop. Your agent can read timestamped transcripts, run local transcription, search meetings, and save structured notes right back into this UI.</p>
+        <pre class="code-block" id="mcpConfigSnippet"></pre>
+
+        <h3>2. Streamable HTTP MCP Endpoint (when daemon is running)</h3>
+        <pre class="code-block" id="mcpHttpSnippet"></pre>
+
+        <h3>3. Global Keybindings (Linux / macOS / Windows)</h3>
+        <p class="muted"><strong>macOS, Windows, or Linux X11:</strong> run <code>meetnote hotkey</code> (install with <code>uv sync --extra hotkey</code>; defaults: <code>Alt+Shift+R</code> toggle, <code>Alt+Shift+M</code> UI).</p>
+        <p class="muted"><strong>Linux Hyprland:</strong> bind directly in your WM config:</p>
+        <pre class="code-block">bind = ALT SHIFT, R, exec, meetnote toggle
+bind = ALT SHIFT, M, exec, meetnote ui</pre>
+
+        <h3>4. Waybar Recording Indicator (Linux)</h3>
+        <pre class="code-block">"custom/meetnote": {
+  "exec": "meetnote status --waybar",
+  "return-type": "json",
+  "interval": 2,
+  "on-click": "meetnote toggle",
+  "on-click-right": "meetnote ui"
+}</pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js?v=0.2.0b3-6"></script>
+</body>
+</html>

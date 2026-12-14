@@ -8,6 +8,7 @@ __pycache__/
 .mypy_cache/
 dist/
 build/
+bin/
 
 # Local data & audio artifacts
 *.wav
