@@ -20,8 +20,30 @@ import httpx
 from meetnote.config import AppConfig, resolve_secret
 from meetnote.models import TranscriptSegment, WordTimestamp
 from meetnote.providers.base import ProgressCallback, STTProvider
+from meetnote.transliterate import romanize_segments
 
 logger = logging.getLogger(__name__)
+
+_HINGLISH_ALIASES = {"hinglish", "hi-latn", "hi-en", "roman-hi"}
+_HINGLISH_INITIAL_PROMPT = (
+    "Hinglish conversation written in Roman English script: "
+    "thik hai ye mai dekh lunga, kal meeting mein discuss karenge, haan bilkul sahi baat hai."
+)
+
+
+def resolve_stt_language(raw_language: str | None) -> tuple[str | None, bool, str | None]:
+    """
+    Resolve configured language string into `(whisper_language, romanize_hinglish, initial_prompt)`.
+    - 'hinglish' (or 'hi-latn' / 'hi-en') -> whisper language='hi' + Hinglish prompt + Devanagari->Roman post-pass
+      so BOTH mic and system tracks stay consistent and never get mis-translated to English or left in Devanagari.
+    - '' / 'auto' / None -> whisper language=None (with per-30s multilingual auto-detect).
+    """
+    norm = (raw_language or "").strip().lower()
+    if norm in ("", "auto", "none"):
+        return None, False, None
+    if norm in _HINGLISH_ALIASES:
+        return "hi", True, _HINGLISH_INITIAL_PROMPT
+    return norm, False, None
 
 # Curated local faster-whisper presets surfaced in CLI, Web GUI, and MCP.
 STT_MODEL_PRESETS: list[dict[str, Any]] = [
@@ -184,7 +206,8 @@ def _transcribe_faster_whisper_in_process(
 
     stt_cfg = config.stt
     model_name = model_override or stt_cfg.model
-    language = language_override if language_override is not None else stt_cfg.language
+    raw_language = language_override if language_override is not None else stt_cfg.language
+    whisper_lang, romanize_hinglish, initial_prompt = resolve_stt_language(raw_language)
 
     if on_progress:
         on_progress(0.05, f"Loading faster-whisper model '{model_name}'...")
@@ -199,14 +222,20 @@ def _transcribe_faster_whisper_in_process(
     )
     try:
         audio_input = _load_audio_16k_float32(audio_path)
-        segments_iter, info = model.transcribe(
-            audio_input,
-            language=language or None,
-            vad_filter=stt_cfg.vad_filter,
-            vad_parameters={"min_silence_duration_ms": 400},
-            word_timestamps=True,
-            beam_size=5,
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": whisper_lang,
+            "vad_filter": stt_cfg.vad_filter,
+            "vad_parameters": {"min_silence_duration_ms": 400},
+            "word_timestamps": True,
+            "beam_size": 5,
+        }
+        if whisper_lang is None:
+            # Re-detect language per 30s chunk instead of locking a 2-hour track to the first 30s
+            transcribe_kwargs["multilingual"] = True
+        if initial_prompt:
+            transcribe_kwargs["initial_prompt"] = initial_prompt
+
+        segments_iter, info = model.transcribe(audio_input, **transcribe_kwargs)
         total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 0.1)
         results: list[TranscriptSegment] = []
         for seg in segments_iter:
@@ -238,6 +267,8 @@ def _transcribe_faster_whisper_in_process(
             if on_progress:
                 frac = min(0.99, float(seg.end) / total_dur)
                 on_progress(frac, f"Transcribing {track} ({int(frac * 100)}%)...")
+        if romanize_hinglish:
+            romanize_segments(results)
         return results
     finally:
         del model
@@ -390,7 +421,9 @@ class WhisperCppSTTProvider(STTProvider):
 
         stt_cfg = config.stt
         model_path = Path(model_override or stt_cfg.whisper_cpp_model_path).expanduser()
-        language = language_override if language_override is not None else (stt_cfg.language or "auto")
+        raw_language = language_override if language_override is not None else (stt_cfg.language or "auto")
+        whisper_lang, romanize_hinglish, _ = resolve_stt_language(raw_language)
+        language = whisper_lang or "auto"
 
         if on_progress:
             on_progress(0.1, f"Running {stt_cfg.whisper_cpp_bin} on {track}...")
@@ -437,6 +470,8 @@ class WhisperCppSTTProvider(STTProvider):
                         text=text,
                     )
                 )
+            if romanize_hinglish:
+                romanize_segments(results)
             if on_progress:
                 on_progress(1.0, f"Finished {track}")
             return results
@@ -476,7 +511,8 @@ class OpenAICompatibleSTTProvider(STTProvider):
         api_key = resolve_secret(stt_cfg.api_key, stt_cfg.api_key_env) or "local"
         base_url = stt_cfg.api_base_url.rstrip("/")
         model = model_override or stt_cfg.model or "whisper-1"
-        language = language_override if language_override is not None else stt_cfg.language
+        raw_language = language_override if language_override is not None else stt_cfg.language
+        language, romanize_hinglish, initial_prompt = resolve_stt_language(raw_language)
 
         if on_progress:
             on_progress(0.15, f"Uploading {track} to {base_url}...")
@@ -515,6 +551,8 @@ class OpenAICompatibleSTTProvider(STTProvider):
             }
             if language:
                 data["language"] = language
+            if initial_prompt:
+                data["prompt"] = initial_prompt
 
             headers = {"Authorization": f"Bearer {api_key}"}
             with upload_path.open("rb") as f:
@@ -556,6 +594,8 @@ class OpenAICompatibleSTTProvider(STTProvider):
                     )
                 )
 
+            if romanize_hinglish:
+                romanize_segments(results)
             if on_progress:
                 on_progress(1.0, f"Received {len(results)} segments for {track}")
             return results

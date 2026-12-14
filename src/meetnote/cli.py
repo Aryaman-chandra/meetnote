@@ -178,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_model = sub.add_parser("model", help="View or switch the active STT model and language (e.g. large-v3-turbo, base.en)")
     p_model.add_argument("name", nargs="?", help="Model name to switch to (omit to list presets and active model)")
-    p_model.add_argument("--lang", help="Language code override ('auto' for auto-detect/Hinglish, 'hi' for Hindi, 'en' for English)")
+    p_model.add_argument("--lang", help="Language override ('hinglish' for Romanized Hindi+English, 'auto', 'hi', 'en')")
     p_model.add_argument("--provider", help="Optional STT provider override (faster-whisper, whisper-cpp, openai-compatible)")
     p_model.add_argument("--json", action="store_true", help="Output raw JSON")
 
@@ -693,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                 marker = "*" if m.get("active") else " "
                 cached = "CACHED" if m.get("cached") else "not cached"
                 print(f"  {marker} {m['id']:16s} [{cached:10s}] {m['size']:8s}  {m['label']}")
-            print("\nSwitch with: meetnote model <name> [--lang auto|hi|en]")
+            print("\nSwitch with: meetnote model <name> [--lang hinglish|auto|hi|en]")
             return 0
 
         if args.command == "list":

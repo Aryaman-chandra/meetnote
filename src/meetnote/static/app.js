@@ -1189,9 +1189,10 @@ function renderSttModelControls() {
 
   const curLang = cfg.stt.language || "";
   const langOpts = [
-    { value: "", label: "Auto (Hinglish/Any)" },
-    { value: "hi", label: "Hindi (hi)" },
+    { value: "hinglish", label: "Hinglish (Roman)" },
+    { value: "", label: "Auto (Original)" },
     { value: "en", label: "English (en)" },
+    { value: "hi", label: "Hindi (Devanagari)" },
   ];
   if (curLang && !langOpts.some((o) => o.value === curLang)) {
     langOpts.push({ value: curLang, label: curLang });
@@ -1285,9 +1286,10 @@ function openSettingsModal() {
       ${(state.sttModels?.models || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("")}
     </datalist>
     <datalist id="sttLangDatalist">
-      <option value="">Auto-detect (English / Hindi / Hinglish)</option>
-      <option value="hi">Hindi (hi)</option>
+      <option value="hinglish">Hinglish (Romanized Hindi + English, e.g. "thik hai ye mai dekh lunga")</option>
+      <option value="">Auto-detect (Original script)</option>
       <option value="en">English (en)</option>
+      <option value="hi">Hindi (Devanagari)</option>
     </datalist>
     <div class="form-grid">
       <div class="form-field full"><label>STT Provider</label><select id="cfgSttProvider">${sttOpts}</select></div>
