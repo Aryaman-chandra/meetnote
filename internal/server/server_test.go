@@ -168,3 +168,61 @@ func TestCrashRecoveryRepairsInterruptedWAV(t *testing.T) {
 		t.Fatalf("expected ~1.0s repaired WAV duration, got %.2fs", recovered.DurationSeconds)
 	}
 }
+
+func TestSkipMicUIAndProcessingExcludesMic(t *testing.T) {
+	svc, handler := setupTestService(t)
+
+	// Embedded UI includes both top-bar and processing-bar mic toggle buttons
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	htmlBody := rec.Body.String()
+	if !strings.Contains(htmlBody, `id="recMicToggleBtn"`) || !strings.Contains(htmlBody, `id="procMicToggleBtn"`) {
+		t.Fatalf("expected mic toggle buttons in embedded HTML")
+	}
+
+	// Create a meeting with ONLY a mic.wav and an invalid STT provider ("nonexistent-stt").
+	// With SkipMic: true, mic.wav MUST be completely skipped (never invoking STT),
+	// whereas SkipMic: false would fail on the mic track!
+	mDir := filepath.Join(svc.Store.MeetingsDir, "yt-media-test")
+	if err := os.MkdirAll(mDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	micPath := filepath.Join(mDir, "mic.wav")
+	if err := os.WriteFile(micPath, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := models.Meeting{
+		ID:         "skipmic001",
+		Title:      "YouTube Lecture Notes",
+		CreatedAt:  models.UTCNow(),
+		Status:     models.StatusRecorded,
+		Directory:  mDir,
+		Audio:      models.AudioFiles{MicPath: &micPath},
+		SpeakerMap: map[string]string{},
+	}
+	if _, err := svc.Store.SaveMeeting(m); err != nil {
+		t.Fatal(err)
+	}
+
+	badProv := "nonexistent-stt"
+	detail, err := svc.ProcessMeeting(context.Background(), "skipmic001", models.ProcessRequest{
+		STTProvider: &badProv,
+		SkipLLM:     true,
+		SkipMic:     true,
+	})
+	if err != nil {
+		t.Fatalf("expected SkipMic=true to skip mic track completely, got error: %v", err)
+	}
+	if len(detail.Transcript) != 0 {
+		t.Fatalf("expected 0 transcript segments when only mic exists and SkipMic=true, got %d", len(detail.Transcript))
+	}
+
+	// Control check: SkipMic=false DOES attempt mic track and hits badProv error
+	if _, err := svc.ProcessMeeting(context.Background(), "skipmic001", models.ProcessRequest{
+		STTProvider: &badProv,
+		SkipLLM:     true,
+		SkipMic:     false,
+	}); err == nil {
+		t.Fatalf("expected SkipMic=false to attempt mic transcription and fail on bad STT provider")
+	}
+}

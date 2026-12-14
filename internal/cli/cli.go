@@ -169,9 +169,9 @@ Daemon & UI:
   ui                               Open Web GUI in browser (auto-starts daemon if needed)
 
 Recording & Keybindings:
-  start [--title T]                Start dual-track mic + speaker recording
+  start [--title T] [--no-mic]     Start recording (--no-mic for YouTube/media speaker-only)
   stop [--auto-process]            Stop and save active recording
-  toggle [--title T]               Toggle recording on/off (ideal for OS hotkey)
+  toggle [--title T] [--no-mic]    Toggle recording on/off (ideal for OS hotkey)
   pause | resume | toggle-pause    Pause / resume active recording
   mark [label...]                  Bookmark current timestamp in active meeting
   status [--waybar] [--json]       Show recording & meeting detector status
@@ -258,6 +258,7 @@ func Run(args []string) int {
 	case "start":
 		fs := flag.NewFlagSet("start", flag.ContinueOnError)
 		title := fs.String("title", "", "Optional meeting title")
+		noMic := fs.Bool("no-mic", false, "Record speaker/media audio only (skip microphone)")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -265,7 +266,7 @@ func Run(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		payload := map[string]any{}
+		payload := map[string]any{"skip_mic": *noMic}
 		if *title != "" {
 			payload["title"] = *title
 		}
@@ -304,6 +305,7 @@ func Run(args []string) int {
 		title := fs.String("title", "", "Optional meeting title")
 		autoProc := fs.Bool("auto-process", false, "Auto-process on stop")
 		skipLLM := fs.Bool("skip-llm", false, "Skip LLM on stop")
+		noMic := fs.Bool("no-mic", false, "Record speaker/media audio only when starting")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -320,6 +322,9 @@ func Run(args []string) int {
 		}
 		if *skipLLM {
 			q.Set("skip_llm", "true")
+		}
+		if *noMic {
+			q.Set("skip_mic", "true")
 		}
 		path := "/api/recording/toggle"
 		if enc := q.Encode(); enc != "" {
@@ -540,6 +545,7 @@ func Run(args []string) int {
 		fs := flag.NewFlagSet("process", flag.ContinueOnError)
 		skipLLM := fs.Bool("skip-llm", false, "Transcribe only (skip LLM)")
 		skipSTT := fs.Bool("skip-stt", false, "Skip STT (re-run LLM only)")
+		noMic := fs.Bool("no-mic", false, "Skip microphone track (process speaker/media audio only)")
 		sttProv := fs.String("stt-provider", "", "STT provider override")
 		sttMod := fs.String("stt-model", "", "STT model override")
 		lang := fs.String("language", "", "Language override (auto, en, hi, hinglish)")
@@ -547,11 +553,11 @@ func Run(args []string) int {
 		llmProv := fs.String("llm", "", "LLM provider override")
 		syncMode := fs.Bool("sync", false, "Wait until processing completes")
 		if err := fs.Parse(rest); err != nil || fs.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "usage: meetnote process <meeting_id> [--skip-llm] [--stt-model M] [--language L] [--sync]")
+			fmt.Fprintln(os.Stderr, "usage: meetnote process <meeting_id> [--skip-llm] [--no-mic] [--stt-model M] [--language L] [--sync]")
 			return 2
 		}
 		mid := fs.Arg(0)
-		req := models.ProcessRequest{SkipLLM: *skipLLM, SkipSTT: *skipSTT}
+		req := models.ProcessRequest{SkipLLM: *skipLLM, SkipSTT: *skipSTT, SkipMic: *noMic}
 		if *sttProv != "" {
 			req.STTProvider = sttProv
 		}

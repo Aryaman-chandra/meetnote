@@ -236,6 +236,7 @@ type ProcessRequest struct {
 	LLMModel            *string `json:"llm_model,omitempty"`
 	SkipSTT             bool    `json:"skip_stt"`
 	SkipLLM             bool    `json:"skip_llm"`
+	SkipMic             bool    `json:"skip_mic"`
 	ExtraInstructions   *string `json:"extra_instructions,omitempty"`
 }
 
@@ -249,6 +250,7 @@ type StartRecordingRequest struct {
 	Title        *string  `json:"title,omitempty"`
 	MicDevice    *string  `json:"mic_device,omitempty"`
 	SystemDevice *string  `json:"system_device,omitempty"`
+	SkipMic      bool     `json:"skip_mic"`
 	Tags         []string `json:"tags,omitempty"`
 }
 

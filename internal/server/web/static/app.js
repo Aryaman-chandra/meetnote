@@ -17,6 +17,8 @@ const state = {
   timelineZoom: 1,
   timelineCollapsed: false,
   timelineTotalDur: 0,
+  recordSkipMic: localStorage.getItem("meetnote_rec_skip_mic") === "1",
+  processSkipMic: localStorage.getItem("meetnote_proc_skip_mic") === "1",
 };
 
 const SPEAKER_PALETTE = [
@@ -144,12 +146,19 @@ function renderRecordingStatus(rec) {
   const ind = $("recIndicator");
   clearInterval(state.recordingTimerHandle);
 
+  const recMicBtn = $("recMicToggleBtn");
   if (rec.is_recording) {
     btn.textContent = "■ Stop Recording";
     btn.classList.add("recording");
     ind.classList.remove("hidden");
     pauseBtn.classList.remove("hidden");
     markBtn.classList.remove("hidden");
+    if (recMicBtn) {
+      recMicBtn.disabled = true;
+      const micOffNow = !rec.mic_device;
+      recMicBtn.classList.toggle("mic-off", micOffNow);
+      recMicBtn.textContent = micOffNow ? "🔇 Media Only" : "🎙 Mic";
+    }
 
     let elapsed = rec.elapsed_seconds || 0;
     if (rec.is_paused) {
@@ -172,6 +181,10 @@ function renderRecordingStatus(rec) {
     ind.classList.remove("paused");
     pauseBtn.classList.add("hidden");
     markBtn.classList.add("hidden");
+    if (recMicBtn) {
+      recMicBtn.disabled = false;
+      renderMicToggleButtons();
+    }
   }
 }
 
@@ -236,6 +249,34 @@ async function importAudioFile(file) {
   }
 }
 
+function renderMicToggleButtons() {
+  const recBtn = $("recMicToggleBtn");
+  if (recBtn && !state.recording.is_recording) {
+    recBtn.classList.toggle("mic-off", state.recordSkipMic);
+    recBtn.textContent = state.recordSkipMic ? "🔇 Media Only" : "🎙 Mic";
+    recBtn.title = state.recordSkipMic
+      ? "Speaker/Media only — microphone will NOT be recorded (click to enable Mic)"
+      : "Dual-track recording — click to turn OFF microphone for YouTube/media notes";
+  }
+  const procBtn = $("procMicToggleBtn");
+  if (procBtn) {
+    const hasMicTrack = Boolean(state.detail?.meeting?.audio?.mic_path);
+    if (state.detail && !hasMicTrack) {
+      procBtn.disabled = true;
+      procBtn.classList.add("mic-off");
+      procBtn.textContent = "🔇 No Mic Track";
+      procBtn.title = "This recording only has speaker/media audio";
+    } else {
+      procBtn.disabled = false;
+      procBtn.classList.toggle("mic-off", state.processSkipMic);
+      procBtn.textContent = state.processSkipMic ? "🔇 Mic: OFF" : "🎙 Mic: ON";
+      procBtn.title = state.processSkipMic
+        ? "Microphone excluded from processing (Speaker / YouTube media only — click to re-enable Mic)"
+        : "Microphone included in processing (click to exclude Mic for YouTube/media notes)";
+    }
+  }
+}
+
 async function toggleRecording() {
   const btn = $("recToggleBtn");
   btn.disabled = true;
@@ -249,11 +290,15 @@ async function toggleRecording() {
       const title = $("newTitleInput").value.trim() || null;
       const rec = await api("/api/recording/start", {
         method: "POST",
-        body: JSON.stringify({ title }),
+        body: JSON.stringify({ title, skip_mic: state.recordSkipMic }),
       });
       $("newTitleInput").value = "";
       renderRecordingStatus(rec);
-      toast(`Recording started: ${rec.title}`);
+      toast(
+        state.recordSkipMic
+          ? `Media-only recording started (mic off): ${rec.title}`
+          : `Recording started: ${rec.title}`
+      );
       await loadMeetings();
     }
   } catch (err) {
@@ -359,6 +404,7 @@ function renderMeetingDetail() {
   `;
 
   loadAudioTrack(state.activeTrack);
+  renderMicToggleButtons();
   renderBookmarks(meeting);
   renderProgress(progress, meeting.status);
   renderNotes(meeting, transcript, notes);
@@ -1436,6 +1482,7 @@ async function triggerProcess(skipLlm) {
     diarization_provider: $("runDiarSelect").value,
     llm_provider: skipLlm ? "none" : $("runLlmSelect").value,
     skip_llm: skipLlm,
+    skip_mic: state.processSkipMic,
   };
   try {
     const prog = await api(`/api/meetings/${state.selectedId}/process`, {
@@ -1443,7 +1490,8 @@ async function triggerProcess(skipLlm) {
       body: JSON.stringify(payload),
     });
     renderProgress(prog, "processing");
-    toast(skipLlm ? "Transcription started..." : "Processing started...");
+    const suffix = state.processSkipMic ? " (speaker only, mic off)" : "";
+    toast((skipLlm ? "Transcription started" : "Processing started") + suffix + "...");
   } catch (err) {
     toast(err.message, true);
   }
@@ -1591,6 +1639,19 @@ function connectEvents() {
 /* ---------- Wire UI Events ---------- */
 function initEvents() {
   $("recToggleBtn").addEventListener("click", toggleRecording);
+  $("recMicToggleBtn")?.addEventListener("click", () => {
+    state.recordSkipMic = !state.recordSkipMic;
+    localStorage.setItem("meetnote_rec_skip_mic", state.recordSkipMic ? "1" : "0");
+    renderMicToggleButtons();
+    toast(state.recordSkipMic ? "Recording mode: Speaker/Media only (mic off)" : "Recording mode: Dual-track (mic + speaker)");
+  });
+  $("procMicToggleBtn")?.addEventListener("click", () => {
+    state.processSkipMic = !state.processSkipMic;
+    localStorage.setItem("meetnote_proc_skip_mic", state.processSkipMic ? "1" : "0");
+    renderMicToggleButtons();
+    toast(state.processSkipMic ? "Processing: Mic OFF (speaker/media audio only)" : "Processing: Mic ON (mic + speaker)");
+  });
+  renderMicToggleButtons();
   $("recPauseBtn").addEventListener("click", togglePauseRecording);
   $("recMarkBtn").addEventListener("click", addLiveBookmark);
   $("importAudioBtn").addEventListener("click", () => $("importFileInput").click());

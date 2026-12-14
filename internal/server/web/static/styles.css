@@ -387,6 +387,29 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 }
 .process-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .process-controls label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.btn-mic-toggle {
+  background: rgba(61, 214, 140, 0.12);
+  border: 1px solid rgba(61, 214, 140, 0.35);
+  color: #79ebb4;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+}
+.btn-mic-toggle:hover:not(:disabled) {
+  background: rgba(61, 214, 140, 0.22);
+}
+.btn-mic-toggle.mic-off {
+  background: rgba(245, 166, 35, 0.14);
+  border-color: rgba(245, 166, 35, 0.45);
+  color: #ffd07a;
+}
+.btn-mic-toggle.mic-off:hover:not(:disabled) {
+  background: rgba(245, 166, 35, 0.24);
+}
+.btn-mic-toggle:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .progress-wrap { margin-top: 8px; display: flex; align-items: center; gap: 12px; }
 .progress-track { flex: 1; height: 6px; background: var(--panel-alt); border-radius: 999px; overflow: hidden; }
 .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }

@@ -131,7 +131,7 @@ func (s *Server) tryProxyTool(ctx context.Context, name string, args map[string]
 		out, err := s.daemonReq(ctx, http.MethodGet, "/api/detector/status", nil)
 		return out, true, err
 	case "start_recording":
-		payload := map[string]any{}
+		payload := map[string]any{"skip_mic": argBool(args, "skip_mic", false)}
 		if t := argStr(args, "title"); t != "" {
 			payload["title"] = t
 		}
@@ -209,6 +209,7 @@ func (s *Server) tryProxyTool(ctx context.Context, name string, args map[string]
 		payload := map[string]any{
 			"skip_llm": name == "transcribe_meeting",
 			"skip_stt": argBool(args, "skip_stt", false),
+			"skip_mic": argBool(args, "skip_mic", false),
 		}
 		for _, k := range []string{"stt_provider", "stt_model", "language", "diarization_provider", "llm_provider"} {
 			if v := argStr(args, k); v != "" {
@@ -418,7 +419,10 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if t := argStr(args, "title"); t != "" {
 			titlePtr = &t
 		}
-		st, err := s.svc.StartRecording(models.StartRecordingRequest{Title: titlePtr}, "manual")
+		st, err := s.svc.StartRecording(models.StartRecordingRequest{
+			Title:   titlePtr,
+			SkipMic: argBool(args, "skip_mic", false),
+		}, "manual")
 		if err != nil {
 			return "", err
 		}
@@ -652,7 +656,11 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		return mustJSON(decs), nil
 	case "transcribe_meeting", "process_meeting":
 		mid := argStr(args, "meeting_id")
-		req := models.ProcessRequest{SkipLLM: name == "transcribe_meeting", SkipSTT: argBool(args, "skip_stt", false)}
+		req := models.ProcessRequest{
+			SkipLLM: name == "transcribe_meeting",
+			SkipSTT: argBool(args, "skip_stt", false),
+			SkipMic: argBool(args, "skip_mic", false),
+		}
 		if v := argStr(args, "stt_provider"); v != "" {
 			req.STTProvider = &v
 		}
@@ -776,7 +784,7 @@ func allTools() []toolDef {
 	return []toolDef{
 		{Name: "get_recording_status", Description: "Check whether MeetNote is currently recording or paused", InputSchema: empty},
 		{Name: "get_meeting_detection_status", Description: "Check local deterministic meeting presence (IDLE / IN_MEETING) and confidence score", InputSchema: empty},
-		{Name: "start_recording", Description: "Start dual-track mic + speaker recording", InputSchema: objSchema(map[string]any{"title": str})},
+		{Name: "start_recording", Description: "Start dual-track mic + speaker recording (set skip_mic=true for speaker/media-only mode)", InputSchema: objSchema(map[string]any{"title": str, "skip_mic": boolean})},
 		{Name: "stop_recording", Description: "Stop and save active recording", InputSchema: objSchema(map[string]any{"auto_process": boolean})},
 		{Name: "pause_recording", Description: "Pause the active recording", InputSchema: empty},
 		{Name: "resume_recording", Description: "Resume a paused recording", InputSchema: empty},
@@ -797,8 +805,8 @@ func allTools() []toolDef {
 		{Name: "list_open_action_items", Description: "List open (or all) action items across all meetings", InputSchema: objSchema(map[string]any{"owner": str, "include_done": boolean, "limit": integer})},
 		{Name: "update_action_item_status", Description: "Mark an action item as 'done' or 'open'", InputSchema: objSchema(map[string]any{"meeting_id": str, "index": integer, "status": str}, "meeting_id", "index")},
 		{Name: "list_decisions", Description: "List decisions across all meetings", InputSchema: objSchema(map[string]any{"query": str, "limit": integer})},
-		{Name: "transcribe_meeting", Description: "Transcribe a recorded meeting without calling an LLM", InputSchema: objSchema(map[string]any{"meeting_id": str, "stt_model": str, "language": str}, "meeting_id")},
-		{Name: "process_meeting", Description: "Run STT + diarization + optional LLM pipeline", InputSchema: objSchema(map[string]any{"meeting_id": str, "stt_provider": str, "stt_model": str, "language": str, "diarization_provider": str, "llm_provider": str, "skip_stt": boolean}, "meeting_id")},
+		{Name: "transcribe_meeting", Description: "Transcribe a recorded meeting without calling an LLM (set skip_mic=true for speaker/media-only)", InputSchema: objSchema(map[string]any{"meeting_id": str, "stt_model": str, "language": str, "skip_mic": boolean}, "meeting_id")},
+		{Name: "process_meeting", Description: "Run STT + diarization + optional LLM pipeline (set skip_mic=true for speaker/media-only)", InputSchema: objSchema(map[string]any{"meeting_id": str, "stt_provider": str, "stt_model": str, "language": str, "diarization_provider": str, "llm_provider": str, "skip_stt": boolean, "skip_mic": boolean}, "meeting_id")},
 		{Name: "cancel_processing", Description: "Stop/cancel an actively running transcription or processing job", InputSchema: objSchema(map[string]any{"meeting_id": str}, "meeting_id")},
 		{Name: "export_meeting", Description: "Export meeting in md, notes_md, transcript_md, srt, or json", InputSchema: objSchema(map[string]any{"meeting_id": str, "format": str}, "meeting_id")},
 		{Name: "list_stt_models", Description: "List active STT model/language and local cache status", InputSchema: empty},

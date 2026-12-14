@@ -331,11 +331,16 @@ func (s *Service) RecoverInterruptedRecordings() []string {
 }
 
 func (s *Service) StartRecording(req models.StartRecordingRequest, source string) (models.RecordingStatus, error) {
-	m, err := s.Store.CreateMeeting(req.Title, req.MicDevice, req.SystemDevice, models.StatusRecording, req.Tags)
+	micReq := req.MicDevice
+	if req.SkipMic {
+		none := "none"
+		micReq = &none
+	}
+	m, err := s.Store.CreateMeeting(req.Title, micReq, req.SystemDevice, models.StatusRecording, req.Tags)
 	if err != nil {
 		return models.RecordingStatus{}, err
 	}
-	st, err := s.Recorder.Start(m.ID, m.Title, m.Directory, req.MicDevice, req.SystemDevice)
+	st, err := s.Recorder.Start(m.ID, m.Title, m.Directory, micReq, req.SystemDevice)
 	if err != nil {
 		_, _ = s.Store.DeleteMeeting(m.ID, true)
 		return models.RecordingStatus{}, err
@@ -390,7 +395,7 @@ func (s *Service) StopRecording(req models.StopRecordingRequest, source string) 
 	return saved, nil
 }
 
-func (s *Service) ToggleRecording(title *string, autoProcess *bool, skipLLM bool) (map[string]any, error) {
+func (s *Service) ToggleRecording(title *string, autoProcess *bool, skipLLM, skipMic bool) (map[string]any, error) {
 	if s.Recorder.Status().IsRecording {
 		m, err := s.StopRecording(models.StopRecordingRequest{AutoProcess: autoProcess, SkipLLM: skipLLM}, "manual")
 		if err != nil {
@@ -398,7 +403,7 @@ func (s *Service) ToggleRecording(title *string, autoProcess *bool, skipLLM bool
 		}
 		return map[string]any{"action": "stopped", "meeting": m}, nil
 	}
-	st, err := s.StartRecording(models.StartRecordingRequest{Title: title}, "manual")
+	st, err := s.StartRecording(models.StartRecordingRequest{Title: title, SkipMic: skipMic}, "manual")
 	if err != nil {
 		return nil, err
 	}
@@ -1089,7 +1094,7 @@ func (s *Service) ProcessMeeting(parentCtx context.Context, meetingID string, re
 		emit("merging", 0.65, fmt.Sprintf("Loaded %d existing transcript segments", len(segments)), nil)
 	} else {
 		var micSegs, sysSegs []models.TranscriptSegment
-		if m.Audio.MicPath != nil && *m.Audio.MicPath != "" {
+		if !req.SkipMic && m.Audio.MicPath != nil && *m.Audio.MicPath != "" {
 			if st, err := os.Stat(*m.Audio.MicPath); err == nil && st.Size() > 100 {
 				if ctx.Err() != nil {
 					return handleErr(context.Canceled)
@@ -1110,10 +1115,16 @@ func (s *Service) ProcessMeeting(parentCtx context.Context, meetingID string, re
 					return handleErr(context.Canceled)
 				}
 				audio.RepairWAVHeader(*m.Audio.SystemPath)
-				emit("transcribing_system", 0.36, fmt.Sprintf("Transcribing system audio (%s)...", sttName), nil)
+				baseP, spanP := 0.36, 0.27
+				sysLabel := fmt.Sprintf("Transcribing system audio (%s)...", sttName)
+				if req.SkipMic {
+					baseP, spanP = 0.08, 0.55
+					sysLabel = fmt.Sprintf("Transcribing speaker audio only — mic off (%s)...", sttName)
+				}
+				emit("transcribing_system", baseP, sysLabel, nil)
 				sysSegs, err = ml.Transcribe(ctx, *m.Audio.SystemPath, "system", cfg.Audio.RemoteSpeakerLabel, cfg,
 					req.STTProvider, req.STTModel, req.Language,
-					func(p float64, msg string) { emit("transcribing_system", 0.36+p*0.27, msg, nil) })
+					func(p float64, msg string) { emit("transcribing_system", baseP+p*spanP, msg, nil) })
 				if err != nil {
 					return handleErr(err)
 				}
@@ -1129,8 +1140,12 @@ func (s *Service) ProcessMeeting(parentCtx context.Context, meetingID string, re
 		if ctx.Err() != nil {
 			return handleErr(context.Canceled)
 		}
-		emit("merging", 0.72, "Merging mic and system tracks chronologically...", nil)
-		segments = storage.MergeAndDeduplicateTracks(micSegs, sysSegs, cfg.Audio.BleedDedup)
+		if req.SkipMic {
+			emit("merging", 0.72, "Finalizing speaker-only transcript (mic excluded)...", nil)
+		} else {
+			emit("merging", 0.72, "Merging mic and system tracks chronologically...", nil)
+		}
+		segments = storage.MergeAndDeduplicateTracks(micSegs, sysSegs, !req.SkipMic && cfg.Audio.BleedDedup)
 		if len(m.SpeakerMap) > 0 {
 			for i := range segments {
 				if mapped, ok := m.SpeakerMap[segments[i].Speaker]; ok {

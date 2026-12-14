@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeetNote — Local Meeting Recorder & Notes</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.0b3-3" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.3.0-go-2" />
 </head>
 <body>
   <div class="app-shell">
@@ -23,6 +23,7 @@
           <span class="pulse-dot"></span>
           <span id="recTimer">00:00</span>
         </div>
+        <button id="recMicToggleBtn" class="btn btn-mic-toggle" title="Toggle microphone capture (turn OFF for YouTube / media notes)">🎙 Mic</button>
         <button id="recMarkBtn" class="btn btn-bookmark hidden" title="Bookmark current moment">★ Mark</button>
         <button id="recPauseBtn" class="btn btn-secondary hidden" title="Pause or resume recording">⏸ Pause</button>
         <button id="recToggleBtn" class="btn btn-record">● Start Recording</button>
@@ -154,6 +155,7 @@
               <label>LLM
                 <select id="runLlmSelect"></select>
               </label>
+              <button id="procMicToggleBtn" class="btn btn-mic-toggle" title="Include or exclude microphone track during transcription & processing (turn OFF for YouTube / media notes)">🎙 Mic: ON</button>
               <button id="transcribeOnlyBtn" class="btn btn-secondary">Transcribe Only (MCP)</button>
               <button id="processFullBtn" class="btn btn-primary">Process Meeting</button>
               <button id="cancelProcessBtn" class="btn btn-danger-ghost hidden" title="Stop active transcription or processing job">■ Stop Processing</button>
@@ -266,6 +268,6 @@ bind = ALT SHIFT, M, exec, meetnote ui</pre>
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=0.2.0b3-6"></script>
+  <script src="/static/app.js?v=0.3.0-go-2"></script>
 </body>
 </html>

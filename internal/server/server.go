@@ -195,7 +195,8 @@ func NewHandler(svc *service.Service, shutdownCtx context.Context) http.Handler 
 			autoPtr = &v
 		}
 		skipLLM := q.Get("skip_llm") == "true" || q.Get("skip_llm") == "1"
-		res, err := svc.ToggleRecording(titlePtr, autoPtr, skipLLM)
+		skipMic := q.Get("skip_mic") == "true" || q.Get("skip_mic") == "1"
+		res, err := svc.ToggleRecording(titlePtr, autoPtr, skipLLM, skipMic)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
