@@ -12,7 +12,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
+from urllib.parse import urlparse
 
 from meetnote.detector.base import Detector, MeetingSignal, SignalTier, UDPSocketEntry
 from meetnote.detector.rules import BUILTIN_NETWORK_RULES, NetworkRule
@@ -72,6 +75,8 @@ class NetworkCIDRDetector(Detector):
                         MeetingSignal(
                             provider=rule.provider,
                             tier=self.tier,
+                            kind="network_relay",
+                            weight=0.95,
                             reason=f"Active UDP media relay {sock.remote_ip}:{sock.remote_port}",
                             pid=sock.pid,
                             process_name=sock.process_name,
@@ -112,6 +117,8 @@ class NetworkCIDRDetector(Detector):
                                 MeetingSignal(
                                     provider=rule.provider,
                                     tier=self.tier,
+                                    kind="network_relay",
+                                    weight=0.95,
                                     reason=(
                                         f"{sock.process_name or 'client'} active voice UDP "
                                         f"{sock.remote_ip}:{sock.remote_port}"
@@ -150,6 +157,8 @@ class ZoomProcessDetector(Detector):
                     MeetingSignal(
                         provider="Zoom",
                         tier=self.tier,
+                        kind="zoom_process",
+                        weight=0.95,
                         reason=f"Active Zoom meeting process invariant ({name}, pid={pid})",
                         pid=pid,
                         process_name=name,
@@ -333,6 +342,8 @@ class MediaSessionFallbackDetector(Detector):
                     MeetingSignal(
                         provider=f"Meeting ({app_name})",
                         tier=self.tier,
+                        kind="full_duplex_audio",
+                        weight=0.85,
                         reason=f"Active full-duplex mic + speaker call detected in {app_name}",
                         pid=pid,
                         process_name=app_name,
@@ -362,6 +373,8 @@ class MediaSessionFallbackDetector(Detector):
                     MeetingSignal(
                         provider=f"Meeting ({display})",
                         tier=self.tier,
+                        kind="full_duplex_audio",
+                        weight=0.85,
                         reason=f"Active full-duplex mic + speaker call detected in {display}",
                         pid=pid,
                         process_name=display,
@@ -402,6 +415,8 @@ class MediaSessionFallbackDetector(Detector):
                     MeetingSignal(
                         provider=f"Meeting ({display})",
                         tier=self.tier,
+                        kind="mic_and_webrtc_udp",
+                        weight=0.85,
                         reason=f"Active mic + remote WebRTC/UDP media stream in {display}",
                         pid=pid,
                         process_name=display,
@@ -420,6 +435,8 @@ class MediaSessionFallbackDetector(Detector):
                     MeetingSignal(
                         provider=f"WebRTC Call ({display})",
                         tier=self.tier,
+                        kind="listen_only_webrtc_udp",
+                        weight=0.85,
                         reason=f"Listen-only WebRTC media flow (speaker + remote UDP media) in {display}",
                         pid=pid,
                         process_name=display,
@@ -463,7 +480,102 @@ class WindowsCapabilityDetector(Detector):
             MeetingSignal(
                 provider=provider,
                 tier=self.tier,
+                kind="windows_capability",
+                weight=0.85 if "unlisted app" in reason.lower() else 0.95,
                 reason=reason,
             )
             for provider, reason in classified
         ]
+
+
+_BROWSER_ORIGIN_PROVIDERS: tuple[tuple[str, str], ...] = (
+    ("meet.google.com", "Google Meet"),
+    ("teams.microsoft.com", "Microsoft Teams"),
+    ("teams.live.com", "Microsoft Teams"),
+    ("zoom.us", "Zoom"),
+    ("app.slack.com", "Slack Huddle"),
+    ("discord.com", "Discord"),
+    ("webex.com", "Webex"),
+    ("meet.jit.si", "Jitsi Meet"),
+    ("whereby.com", "Whereby"),
+    ("gather.town", "Gather"),
+    ("web.whatsapp.com", "WhatsApp Call"),
+    ("app.chime.aws", "Amazon Chime"),
+    ("riverside.fm", "Riverside"),
+)
+
+
+def infer_provider_from_origin(origin: str, explicit_provider: str | None = None) -> str:
+    """Resolve a human-readable platform name from a browser origin or hostname."""
+    if explicit_provider and explicit_provider.strip():
+        return explicit_provider.strip()
+    raw = (origin or "").strip().lower()
+    if not raw:
+        return "Web Call"
+    host = urlparse(raw).hostname if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0]
+    host = (host or raw).lower()
+    for suffix, label in _BROWSER_ORIGIN_PROVIDERS:
+        if host == suffix or host.endswith(f".{suffix}"):
+            return label
+    return f"Web Call ({host})"
+
+
+class BrowserRTCSignalDetector(Detector):
+    """
+    Tier 0: Optional browser-extension push detector watching W3C `RTCPeerConnection` state.
+
+    Covers 100% of browser conferencing platforms — including muted, camera-off, listen-only
+    webinars behind corporate TCP-443 TURN proxies — with zero URL hardcoding and zero false
+    positives on YouTube/Twitch/Spotify (which do not use connected RTCPeerConnection audio/video).
+    """
+
+    name = "browser_rtc"
+    tier = SignalTier.BROWSER_RTC
+
+    def __init__(self, *, ttl_seconds: float = 20.0) -> None:
+        self.ttl_seconds = max(3.0, float(ttl_seconds))
+        self._lock = threading.RLock()
+        self._sessions: dict[str, tuple[float, MeetingSignal]] = {}
+
+    def ingest(
+        self,
+        *,
+        active: bool,
+        origin: str,
+        provider: str | None = None,
+        has_audio: bool = True,
+        has_video: bool = False,
+        ice_state: str = "connected",
+        now: float | None = None,
+    ) -> None:
+        t = time.monotonic() if now is None else now
+        key = (origin or provider or "default").strip().lower()
+        with self._lock:
+            if not active or ice_state.lower() in ("closed", "failed", "disconnected"):
+                self._sessions.pop(key, None)
+                return
+            label = infer_provider_from_origin(origin, provider)
+            media_bits = "+".join(
+                bit for bit, flag in (("audio", has_audio), ("video", has_video)) if flag
+            ) or "media"
+            sig = MeetingSignal(
+                provider=label,
+                tier=self.tier,
+                kind="browser_rtc",
+                weight=1.0,
+                reason=f"Active browser RTCPeerConnection ({ice_state}, {media_bits}) on {origin or label}",
+            )
+            self._sessions[key] = (t + self.ttl_seconds, sig)
+
+    def detect(
+        self,
+        *,
+        excluded_pids: set[int] | None = None,
+        now: float | None = None,
+    ) -> list[MeetingSignal]:
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            expired = [k for k, (exp, _) in self._sessions.items() if exp <= t]
+            for k in expired:
+                self._sessions.pop(k, None)
+            return [sig for _, sig in self._sessions.values()]

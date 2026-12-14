@@ -18,6 +18,7 @@ from meetnote.config import AppConfig, ConfigManager
 from meetnote.mcp_server import create_mcp_server
 from meetnote.models import (
     AddBookmarkRequest,
+    BrowserRTCSignalRequest,
     ImportPathRequest,
     MeetingStatus,
     ProcessRequest,
@@ -134,6 +135,18 @@ def create_app(service: MeetNoteService | None = None) -> FastAPI:
             return svc.respond_to_detector_prompt(action).model_dump(mode="json")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/detector/browser-signal")
+    async def detector_browser_signal(req: BrowserRTCSignalRequest) -> dict[str, Any]:
+        st = svc.ingest_browser_rtc_signal(
+            active=req.active,
+            origin=req.origin,
+            provider=req.provider,
+            has_audio=req.has_audio,
+            has_video=req.has_video,
+            ice_state=req.ice_state,
+        )
+        return st.model_dump(mode="json")
 
     # ------------------------------------------------------------------
     # Recording Controls

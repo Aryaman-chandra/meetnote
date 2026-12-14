@@ -135,6 +135,25 @@ class MeetNoteService:
     def get_detector_status(self) -> DetectorStatus:
         return self.detector.status()
 
+    def ingest_browser_rtc_signal(
+        self,
+        *,
+        active: bool,
+        origin: str,
+        provider: str | None = None,
+        has_audio: bool = True,
+        has_video: bool = False,
+        ice_state: str = "connected",
+    ) -> DetectorStatus:
+        return self.detector.ingest_browser_rtc_signal(
+            active=active,
+            origin=origin,
+            provider=provider,
+            has_audio=has_audio,
+            has_video=has_video,
+            ice_state=ice_state,
+        )
+
     def respond_to_detector_prompt(self, action: str) -> DetectorStatus:
         act = action.strip().lower()
         if act in ("confirm", "record", "yes"):

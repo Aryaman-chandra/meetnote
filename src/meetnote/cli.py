@@ -440,9 +440,10 @@ def main(argv: list[str] | None = None) -> int:
                 sm = MeetingStateMachine(
                     enter_debounce_seconds=cfg.detector.enter_debounce_seconds,
                     exit_debounce_seconds=cfg.detector.exit_debounce_seconds,
+                    fusion_threshold=cfg.detector.fusion_threshold,
                 )
                 print(
-                    json.dumps({"state": sm.state.value, "provider": None, "event": "startup"}),
+                    json.dumps({"state": sm.state.value, "provider": None, "confidence": 0.0, "event": "startup"}),
                     flush=True,
                 )
                 try:
@@ -458,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "state": tr.new_state.value,
                                         "provider": tr.provider,
                                         "tier": tr.tier.value if tr.tier else None,
+                                        "confidence": tr.confidence,
                                         "signals": [s.model_dump(mode="json") for s in tr.signals],
                                     }
                                 ),
@@ -475,24 +477,33 @@ def main(argv: list[str] | None = None) -> int:
                     if exc.code != 404:
                         raise
             if info is None:
+                from meetnote.detector.fusion import SignalFusionEngine
                 from meetnote.detector.manager import build_default_detectors
 
                 signals = []
                 for d in build_default_detectors(cfg.detector):
                     signals.extend(d.detect())
+                decision = SignalFusionEngine(threshold=cfg.detector.fusion_threshold).evaluate(signals)
                 info = {
-                    "state": "IN_MEETING" if signals else "IDLE",
-                    "provider": signals[0].provider if signals else None,
-                    "signals": [s.model_dump(mode="json") for s in signals],
+                    "state": "IN_MEETING" if decision.is_meeting else "IDLE",
+                    "provider": decision.primary.provider if decision.primary else None,
+                    "confidence": decision.score,
+                    "threshold": decision.threshold,
+                    "signals": [s.model_dump(mode="json") for s in decision.signals],
                 }
             if args.json:
                 print(json.dumps(info, indent=2))
             else:
                 st_str = info.get("state", "IDLE")
                 prov = info.get("provider")
-                print(f"{st_str}" + (f" ({prov})" if prov else ""))
+                conf = info.get("confidence")
+                thresh = info.get("threshold", cfg.detector.fusion_threshold)
+                conf_str = f" [confidence={conf:.2f}/{thresh:.2f}]" if isinstance(conf, (int, float)) else ""
+                print(f"{st_str}" + (f" ({prov})" if prov else "") + conf_str)
                 for sig in info.get("signals", []):
-                    print(f"  - [{sig['tier']}] {sig['provider']}: {sig['reason']}")
+                    w = sig.get("weight", 1.0)
+                    kind = sig.get("kind", "generic")
+                    print(f"  - [{sig['tier']}/{kind} +{w:.2f}] {sig['provider']}: {sig['reason']}")
             return 0
 
         if args.command == "config":

@@ -7,13 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from meetnote.detector.base import MeetingSignal, PresenceState, SignalTier
+from meetnote.detector.fusion import TIER_PRIORITY, SignalFusionEngine, is_specific_provider
 from meetnote.models import utc_now
-
-_TIER_PRIORITY = {
-    SignalTier.NETWORK_CIDR: 1,
-    SignalTier.NATIVE_INVARIANT: 2,
-    SignalTier.MEDIA_FALLBACK: 3,
-}
 
 
 @dataclass
@@ -23,14 +18,16 @@ class StateTransition:
     new_state: PresenceState
     provider: str | None = None
     tier: SignalTier | None = None
+    confidence: float = 0.0
     signals: list[MeetingSignal] = field(default_factory=list)
 
 
 class MeetingStateMachine:
     """
-    Deterministic debounced state machine:
-    - IDLE -> IN_MEETING after signal holds continuously for `enter_debounce_seconds` (default 5s)
-    - IN_MEETING -> IDLE after signal stays absent continuously for `exit_debounce_seconds` (default 10s)
+    Weighted-fusion debounced state machine:
+    - Evaluates all signals through `SignalFusionEngine` (`score >= fusion_threshold`)
+    - IDLE -> IN_MEETING after fused confidence holds continuously for `enter_debounce_seconds` (default 5s)
+    - IN_MEETING -> IDLE after fused confidence stays below threshold for `exit_debounce_seconds` (default 10s)
     """
 
     def __init__(
@@ -38,18 +35,29 @@ class MeetingStateMachine:
         *,
         enter_debounce_seconds: float = 5.0,
         exit_debounce_seconds: float = 10.0,
+        fusion_threshold: float = 0.80,
     ) -> None:
         self.enter_debounce_seconds = max(0.0, enter_debounce_seconds)
         self.exit_debounce_seconds = max(0.0, exit_debounce_seconds)
+        self._fusion = SignalFusionEngine(threshold=fusion_threshold)
 
         self.state: PresenceState = PresenceState.IDLE
         self.provider: str | None = None
         self.tier: SignalTier | None = None
+        self.confidence: float = 0.0
         self.signals: list[MeetingSignal] = []
         self.since: datetime | None = None
 
         self._candidate_enter_since: float | None = None
         self._candidate_exit_since: float | None = None
+
+    @property
+    def fusion_threshold(self) -> float:
+        return self._fusion.threshold
+
+    @fusion_threshold.setter
+    def fusion_threshold(self, value: float) -> None:
+        self._fusion.threshold = max(0.05, float(value))
 
     @property
     def has_pending_transition(self) -> bool:
@@ -60,7 +68,14 @@ class MeetingStateMachine:
     def _pick_primary_signal(signals: list[MeetingSignal]) -> MeetingSignal | None:
         if not signals:
             return None
-        return min(signals, key=lambda s: _TIER_PRIORITY.get(s.tier, 99))
+        return min(
+            signals,
+            key=lambda s: (
+                0 if is_specific_provider(s.provider) else 1,
+                TIER_PRIORITY.get(s.tier, 99),
+                -s.weight,
+            ),
+        )
 
     def update(
         self,
@@ -70,8 +85,11 @@ class MeetingStateMachine:
     ) -> StateTransition:
         t = time.monotonic() if now is None else now
         old_state = self.state
-        has_signal = len(signals) > 0
-        primary = self._pick_primary_signal(signals)
+        decision = self._fusion.evaluate(signals)
+        self.confidence = decision.score
+        has_signal = decision.is_meeting
+        primary = decision.primary
+        fused_signals = decision.signals
 
         if self.state == PresenceState.IDLE:
             self._candidate_exit_since = None
@@ -82,7 +100,7 @@ class MeetingStateMachine:
                     self.state = PresenceState.IN_MEETING
                     self.provider = primary.provider
                     self.tier = primary.tier
-                    self.signals = list(signals)
+                    self.signals = list(fused_signals)
                     self.since = utc_now()
                     self._candidate_enter_since = None
                     return StateTransition(
@@ -91,6 +109,7 @@ class MeetingStateMachine:
                         new_state=self.state,
                         provider=self.provider,
                         tier=self.tier,
+                        confidence=self.confidence,
                         signals=self.signals,
                     )
             else:
@@ -101,16 +120,26 @@ class MeetingStateMachine:
                 new_state=self.state,
                 provider=self.provider,
                 tier=self.tier,
-                signals=list(signals),
+                confidence=self.confidence,
+                signals=list(fused_signals),
             )
 
         # Currently IN_MEETING
         self._candidate_enter_since = None
         if has_signal and primary is not None:
             self._candidate_exit_since = None
-            self.signals = list(signals)
-            # Upgrade provider if a higher-priority deterministic tier appears (e.g. fallback -> Google Meet CIDR)
-            if self.tier is None or _TIER_PRIORITY.get(primary.tier, 99) <= _TIER_PRIORITY.get(self.tier, 99):
+            self.signals = list(fused_signals)
+            # Upgrade provider if a more specific platform or higher-priority tier appears
+            cur_specific = is_specific_provider(self.provider or "")
+            new_specific = is_specific_provider(primary.provider)
+            if (
+                self.tier is None
+                or (new_specific and not cur_specific)
+                or (
+                    new_specific == cur_specific
+                    and TIER_PRIORITY.get(primary.tier, 99) <= TIER_PRIORITY.get(self.tier, 99)
+                )
+            ):
                 self.provider = primary.provider
                 self.tier = primary.tier
             return StateTransition(
@@ -119,10 +148,11 @@ class MeetingStateMachine:
                 new_state=self.state,
                 provider=self.provider,
                 tier=self.tier,
+                confidence=self.confidence,
                 signals=self.signals,
             )
 
-        # No signal observed while IN_MEETING -> debounce exit
+        # Confidence fell below threshold while IN_MEETING -> debounce exit
         if self._candidate_exit_since is None:
             self._candidate_exit_since = t
         if (t - self._candidate_exit_since) >= self.exit_debounce_seconds:
@@ -139,6 +169,7 @@ class MeetingStateMachine:
                 new_state=self.state,
                 provider=prev_provider,
                 tier=None,
+                confidence=self.confidence,
                 signals=[],
             )
 
@@ -148,5 +179,6 @@ class MeetingStateMachine:
             new_state=self.state,
             provider=self.provider,
             tier=self.tier,
+            confidence=self.confidence,
             signals=self.signals,
         )

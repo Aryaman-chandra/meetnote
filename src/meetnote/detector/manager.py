@@ -17,12 +17,15 @@ from typing import Any
 from meetnote.config import DetectorConfig
 from meetnote.detector.base import Detector, DetectorStatus, MeetingSignal, PresenceState
 from meetnote.detector.detectors import (
+    BrowserRTCSignalDetector,
     MediaSessionFallbackDetector,
     NetworkCIDRDetector,
     WindowsCapabilityDetector,
     ZoomProcessDetector,
 )
 from meetnote.detector.events import OSEventWatcher, create_os_event_watcher
+from meetnote.detector.macos_telemetry import MacOSMediaTelemetryDetector
+from meetnote.detector.pipewire import PipeWireInvariantDetector
 from meetnote.detector.prompt import (
     ActivePromptHandle,
     show_meeting_confirmation_popup,
@@ -36,7 +39,12 @@ from meetnote.platform import get_platform_backend
 logger = logging.getLogger(__name__)
 
 
-def build_default_detectors(cfg: DetectorConfig) -> list[Detector]:
+def build_default_detectors(
+    cfg: DetectorConfig,
+    *,
+    browser_rtc: BrowserRTCSignalDetector | None = None,
+    get_recording_active: Callable[[], bool] | None = None,
+) -> list[Detector]:
     rules = list(BUILTIN_NETWORK_RULES)
     # Allow user-defined custom CIDR/port rules from config.toml
     for custom in cfg.custom_rules:
@@ -56,12 +64,21 @@ def build_default_detectors(cfg: DetectorConfig) -> list[Detector]:
         except Exception as exc:
             logger.warning("Skipping invalid custom detector rule %s: %s", custom, exc)
 
-    detectors: list[Detector] = [
-        NetworkCIDRDetector(rules=tuple(rules)),
-        ZoomProcessDetector(),
-    ]
+    detectors: list[Detector] = []
+    if browser_rtc is not None:
+        detectors.append(browser_rtc)
+    detectors.extend(
+        [
+            NetworkCIDRDetector(rules=tuple(rules)),
+            ZoomProcessDetector(),
+        ]
+    )
     if sys.platform.startswith("win"):
         detectors.append(WindowsCapabilityDetector())
+    elif sys.platform == "darwin":
+        detectors.append(MacOSMediaTelemetryDetector(get_recording_active=get_recording_active))
+    elif sys.platform.startswith("linux"):
+        detectors.append(PipeWireInvariantDetector())
     if cfg.enable_media_fallback:
         detectors.append(MediaSessionFallbackDetector())
     return detectors
@@ -99,7 +116,16 @@ class MeetingDetectorManager:
         end_prompt_launcher: Callable[..., ActivePromptHandle] | None = None,
     ) -> None:
         self.config = config
-        self.detectors = detectors if detectors is not None else build_default_detectors(config)
+        self._browser_rtc = BrowserRTCSignalDetector()
+        self.detectors = (
+            detectors
+            if detectors is not None
+            else build_default_detectors(
+                config,
+                browser_rtc=self._browser_rtc,
+                get_recording_active=get_recording_active,
+            )
+        )
         self._get_recording_active = get_recording_active
         self._get_excluded_pids = get_excluded_pids or (lambda: {os.getpid()})
         self._on_start_recording = on_start_recording
@@ -112,6 +138,7 @@ class MeetingDetectorManager:
         self._sm = MeetingStateMachine(
             enter_debounce_seconds=config.enter_debounce_seconds,
             exit_debounce_seconds=config.exit_debounce_seconds,
+            fusion_threshold=config.fusion_threshold,
         )
         self._last_checked_at: datetime | None = None
         self._prompt_pending: bool = False
@@ -131,7 +158,39 @@ class MeetingDetectorManager:
             self.config = config
             self._sm.enter_debounce_seconds = config.enter_debounce_seconds
             self._sm.exit_debounce_seconds = config.exit_debounce_seconds
-            self.detectors = build_default_detectors(config)
+            self._sm.fusion_threshold = config.fusion_threshold
+            self.detectors = build_default_detectors(
+                config,
+                browser_rtc=self._browser_rtc,
+                get_recording_active=self._get_recording_active,
+            )
+
+    def ingest_browser_rtc_signal(
+        self,
+        *,
+        active: bool,
+        origin: str,
+        provider: str | None = None,
+        has_audio: bool = True,
+        has_video: bool = False,
+        ice_state: str = "connected",
+    ) -> DetectorStatus:
+        """Accept a push heartbeat from an optional browser RTCPeerConnection extension."""
+        self._browser_rtc.ingest(
+            active=active,
+            origin=origin,
+            provider=provider,
+            has_audio=has_audio,
+            has_video=has_video,
+            ice_state=ice_state,
+        )
+        # Wake the background loop immediately if running
+        if self._wake_event is not None and self._loop_ref is not None:
+            try:
+                self._loop_ref.call_soon_threadsafe(self._wake_event.set)
+            except RuntimeError:
+                pass
+        return self.status()
 
     def status(self) -> DetectorStatus:
         with self._lock:
@@ -143,6 +202,8 @@ class MeetingDetectorManager:
                 state=self._sm.state,
                 provider=self._sm.provider,
                 tier=self._sm.tier,
+                confidence=self._sm.confidence,
+                threshold=self._sm.fusion_threshold,
                 signals=list(self._sm.signals),
                 since=self._sm.since,
                 prompt_pending=self._prompt_pending,

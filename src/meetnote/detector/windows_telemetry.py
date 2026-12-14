@@ -68,18 +68,18 @@ _BROWSER_STEMS: dict[str, str] = {
 # Only consulted AFTER a browser already holds an active mic/cam handle, purely to name the platform cleanly
 _BROWSER_TITLE_HINTS: tuple[tuple[str, str], ...] = (
     ("google meet", "Google Meet"),
-    ("meet - ", "Google Meet"),
+    ("jitsi meet", "Jitsi Meet"),
     ("microsoft teams", "Microsoft Teams"),
     ("zoom workplace", "Zoom"),
     ("zoom meeting", "Zoom"),
     ("huddle", "Slack Huddle"),
     ("slack", "Slack Huddle"),
     ("discord", "Discord"),
-    ("jitsi meet", "Jitsi Meet"),
     ("webex", "Webex"),
     ("whereby", "Whereby"),
     ("gather", "Gather"),
     ("whatsapp", "WhatsApp Call"),
+    ("meet - ", "Google Meet"),
 )
 
 

@@ -128,6 +128,7 @@ class DetectorConfig(BaseModel):
     on_meeting_end: str = "auto_stop"      # auto_stop | prompt | notify | ignore (manual recordings always prompt instead of force-stop)
     auto_stop_on_meeting_end: bool = True  # Legacy alias; honored alongside on_meeting_end
     enable_media_fallback: bool = True     # Tier 3 general-case heuristics for unlisted & listen-only meeting platforms
+    fusion_threshold: float = 0.80         # Weighted evidence fusion threshold (0.0-1.5) required for IN_MEETING
     custom_rules: list[CustomDetectorRuleConfig] = Field(default_factory=list)
 
 

@@ -287,6 +287,15 @@ class SetSTTModelRequest(BaseModel):
     provider: str | None = None
 
 
+class BrowserRTCSignalRequest(BaseModel):
+    active: bool = True
+    origin: str = ""
+    provider: str | None = None
+    has_audio: bool = True
+    has_video: bool = False
+    ice_state: str = "connected"
+
+
 class ProviderInfo(BaseModel):
     name: str
     kind: str  # "stt", "diarization", "llm"

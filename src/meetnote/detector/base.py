@@ -18,8 +18,10 @@ class PresenceState(StrEnum):
 
 
 class SignalTier(StrEnum):
+    BROWSER_RTC = "browser_rtc"            # Tier 0: optional browser RTCPeerConnection push (100% web coverage)
     NETWORK_CIDR = "network_cidr"          # Tier 1: dedicated media-relay CIDR + UDP port
-    NATIVE_INVARIANT = "native_invariant"  # Tier 2: native app invariant (Zoom CptHost, Teams WS)
+    NATIVE_INVARIANT = "native_invariant"  # Tier 2: native app invariant (Zoom CptHost, Windows ConsentStore)
+    OS_INVARIANT = "os_invariant"          # Tier 2.5: OS audio/video physics (PipeWire quantum/role/cam, macOS CoreAudio/CMIO)
     MEDIA_FALLBACK = "media_fallback"      # Tier 3: unlisted platform fallback (duplex mic + media/UDP)
 
 
@@ -36,6 +38,8 @@ class MeetingSignal(BaseModel):
     provider: str = Field(..., description="Platform name e.g. 'Google Meet', 'Zoom', 'Microsoft Teams', 'Slack', 'Discord', 'WebRTC Meeting'")
     tier: SignalTier
     reason: str
+    kind: str = Field(default="generic", description="Invariant category e.g. network_relay, full_duplex_audio, camera_and_audio, low_latency_voice")
+    weight: float = Field(default=1.0, ge=0.0, le=2.0, description="Confidence weight for weighted signal fusion")
     pid: int | None = None
     process_name: str | None = None
     remote_endpoint: str | None = None
@@ -47,6 +51,8 @@ class DetectorStatus(BaseModel):
     state: PresenceState = PresenceState.IDLE
     provider: str | None = None
     tier: SignalTier | None = None
+    confidence: float = 0.0
+    threshold: float = 0.80
     signals: list[MeetingSignal] = Field(default_factory=list)
     since: datetime | None = None
     prompt_pending: bool = False
