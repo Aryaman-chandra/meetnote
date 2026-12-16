@@ -51,12 +51,14 @@ type STTConfig struct {
 }
 
 type DiarizationConfig struct {
-	Provider               string `toml:"provider" json:"provider"`
-	MinSpeakers            int    `toml:"min_speakers" json:"min_speakers"`
-	MaxSpeakers            int    `toml:"max_speakers" json:"max_speakers"`
-	ONNXEmbeddingModelPath string `toml:"onnx_embedding_model_path" json:"onnx_embedding_model_path"`
-	HFTokenEnv             string `toml:"hf_token_env" json:"hf_token_env"`
-	HFToken                string `toml:"hf_token" json:"hf_token"`
+	Provider               string  `toml:"provider" json:"provider"`
+	MinSpeakers            int     `toml:"min_speakers" json:"min_speakers"`
+	MaxSpeakers            int     `toml:"max_speakers" json:"max_speakers"`
+	ONNXEmbeddingModelPath string  `toml:"onnx_embedding_model_path" json:"onnx_embedding_model_path"`
+	HFTokenEnv             string  `toml:"hf_token_env" json:"hf_token_env"`
+	HFToken                string  `toml:"hf_token" json:"hf_token"`
+	VoiceprintEnabled      bool    `toml:"voiceprint_enabled" json:"voiceprint_enabled"`
+	VoiceprintThreshold    float64 `toml:"voiceprint_threshold" json:"voiceprint_threshold"`
 }
 
 type LLMConfig struct {
@@ -223,10 +225,12 @@ func DefaultConfig() AppConfig {
 			APIKeyEnv:         "OPENAI_API_KEY",
 		},
 		Diarization: DiarizationConfig{
-			Provider:    "lightweight",
-			MinSpeakers: 1,
-			MaxSpeakers: 6,
-			HFTokenEnv:  "HF_TOKEN",
+			Provider:            "lightweight",
+			MinSpeakers:         1,
+			MaxSpeakers:         6,
+			HFTokenEnv:          "HF_TOKEN",
+			VoiceprintEnabled:   true,
+			VoiceprintThreshold: 0.86,
 		},
 		LLM: LLMConfig{
 			Provider:           "none",

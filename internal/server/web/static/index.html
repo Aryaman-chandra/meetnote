@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeetNote — Local Meeting Recorder & Notes</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.3.0-go-2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.3.0-go-3" />
 </head>
 <body>
   <div class="app-shell">
@@ -210,6 +210,7 @@
                 <button class="seg-toggle-btn" data-view="lanes">Speaker Lanes</button>
                 <button class="seg-toggle-btn" data-view="compact">Compact</button>
               </div>
+              <button id="matchVoicesBtn" class="btn btn-secondary btn-sm" title="Match unlabeled speakers in this meeting against your saved voiceprints">Match Voices</button>
               <span class="hint">Click timeline bar or timestamp to jump • Click ✎ or badge to rename speaker</span>
             </div>
             <div id="transcriptList" class="transcript-list"></div>
@@ -268,6 +269,6 @@ bind = ALT SHIFT, M, exec, meetnote ui</pre>
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=0.3.0-go-2"></script>
+  <script src="/static/app.js?v=0.3.0-go-3"></script>
 </body>
 </html>

@@ -746,7 +746,10 @@ function buildTimelineClusters(speakerSegs, mergeGapSec) {
 }
 
 async function renameSpeakerPrompt(oldLabel) {
-  const newLabel = prompt(`Rename speaker "${oldLabel}" across this meeting to:`, oldLabel);
+  const newLabel = prompt(
+    `Rename speaker "${oldLabel}" across this meeting to:\n(Naming a real person automatically saves their voice signature for future meetings)`,
+    oldLabel
+  );
   if (!newLabel || newLabel.trim() === oldLabel) return;
   try {
     state.detail = await api(`/api/meetings/${state.selectedId}/speakers/rename`, {
@@ -757,9 +760,34 @@ async function renameSpeakerPrompt(oldLabel) {
       state.selectedSpeaker = newLabel.trim();
     }
     renderMeetingDetail();
-    toast(`Renamed "${oldLabel}" → "${newLabel.trim()}"`);
+    toast(`Renamed "${oldLabel}" → "${newLabel.trim()}" (voice signature updated)`);
   } catch (err) {
     toast(err.message, true);
+  }
+}
+
+async function matchMeetingVoices() {
+  if (!state.selectedId) return;
+  const btn = $("matchVoicesBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/meetings/${state.selectedId}/voiceprints/match`, { method: "POST" });
+    const matches = res.matches || [];
+    if (res.detail) {
+      state.detail = res.detail;
+      renderMeetingDetail();
+      await loadMeetings();
+    }
+    if (matches.length > 0) {
+      const desc = matches.map((m) => `${m.cluster_label} → ${m.matched_name} (${Math.round(m.similarity * 100)}%)`).join(", ");
+      toast(`Matched voices: ${desc}`);
+    } else {
+      toast("No unlabeled speakers matched your saved voiceprints");
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1368,10 +1396,13 @@ function openSettingsModal() {
       <div class="form-field"><label>STT API Key (or leave blank to use env var)</label><input id="cfgSttKey" type="password" value="${esc(cfg.stt.api_key)}" /></div>
     </div>
 
-    <h3>Remote Speaker Diarization</h3>
+    <h3>Remote Speaker Diarization &amp; Voiceprint Recognition</h3>
     <div class="form-grid">
-      <div class="form-field full"><label>Diarization Provider</label><select id="cfgDiarProvider">${diarOpts}</select></div>
+      <div class="form-field"><label>Diarization Provider</label><select id="cfgDiarProvider">${diarOpts}</select></div>
+      <div class="form-field"><label>Voice Match Threshold (0.75–0.95)</label><input id="cfgVoiceThreshold" type="number" step="0.01" min="0.50" max="0.99" value="${esc(cfg.diarization?.voiceprint_threshold ?? 0.86)}" /></div>
     </div>
+    <label class="form-check"><input type="checkbox" id="cfgVoiceEnabled" ${cfg.diarization?.voiceprint_enabled !== false ? "checked" : ""} /> Auto-save voiceprints when renaming remote speakers &amp; auto-label future meetings</label>
+    <div id="savedVoiceprintsList" class="muted" style="margin:6px 0 14px;font-size:12px">Loading saved voiceprints...</div>
 
     <h3>Note Extraction (LLM — set to <code>none</code> to use any MCP Agent instead)</h3>
     <div class="form-grid">
@@ -1423,6 +1454,47 @@ function openSettingsModal() {
     </div>
   `;
   $("settingsModal").classList.remove("hidden");
+  loadSavedVoiceprintsInSettings();
+}
+
+async function loadSavedVoiceprintsInSettings() {
+  const el = $("savedVoiceprintsList");
+  if (!el) return;
+  try {
+    const vps = await api("/api/voiceprints");
+    if (!vps || !vps.length) {
+      el.innerHTML = `<span class="muted">No saved voice signatures yet. Rename a remote speaker (e.g. <code>Speaker 1</code> → <code>Monty</code>) to enroll automatically.</span>`;
+      return;
+    }
+    el.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
+        ${vps
+          .map(
+            (vp) => `
+          <span class="bookmark-pill" style="background:rgba(91,155,255,0.14);border-color:rgba(91,155,255,0.4);color:#cfe2ff">
+            <strong>${esc(vp.name)}</strong>
+            <span class="muted" style="font-size:11px">${Number(vp.sample_seconds || 0).toFixed(0)}s • ${vp.sample_count || 1}×</span>
+            <button type="button" class="bookmark-del vp-del-btn" data-vp-name="${esc(vp.name)}" title="Forget ${esc(vp.name)}'s voiceprint">✕</button>
+          </span>`
+          )
+          .join("")}
+      </div>`;
+    el.querySelectorAll(".vp-del-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.vpName;
+        if (!name || !confirm(`Forget saved voice signature for "${name}"?`)) return;
+        try {
+          await api(`/api/voiceprints/${encodeURIComponent(name)}`, { method: "DELETE" });
+          toast(`Forgot voice signature for ${name}`);
+          loadSavedVoiceprintsInSettings();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  } catch (err) {
+    el.textContent = "Failed to load voiceprints: " + err.message;
+  }
 }
 
 async function saveSettings() {
@@ -1442,6 +1514,8 @@ async function saveSettings() {
   cfg.stt.api_key = $("cfgSttKey").value.trim();
 
   cfg.diarization.provider = $("cfgDiarProvider").value;
+  cfg.diarization.voiceprint_enabled = $("cfgVoiceEnabled") ? $("cfgVoiceEnabled").checked : true;
+  cfg.diarization.voiceprint_threshold = parseFloat($("cfgVoiceThreshold")?.value) || 0.86;
 
   cfg.llm.provider = $("cfgLlmProvider").value;
   cfg.llm.model = $("cfgLlmModel").value.trim();
@@ -1675,6 +1749,7 @@ function initEvents() {
   $("transcribeOnlyBtn").addEventListener("click", () => triggerProcess(true));
   $("processFullBtn").addEventListener("click", () => triggerProcess(false));
   $("cancelProcessBtn").addEventListener("click", cancelActiveProcess);
+  $("matchVoicesBtn")?.addEventListener("click", matchMeetingVoices);
 
   $("mcpHelpBtn").addEventListener("click", () => {
     const origin = window.location.origin;

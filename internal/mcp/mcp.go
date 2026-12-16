@@ -204,6 +204,13 @@ func (s *Server) tryProxyTool(ctx context.Context, name string, args map[string]
 		}
 		out, err := s.daemonReq(ctx, http.MethodPut, "/api/meetings/"+url.PathEscape(mid)+"/notes", saveReq)
 		return out, true, err
+	case "delete_voiceprint":
+		out, err := s.daemonReq(ctx, http.MethodDelete, "/api/voiceprints/"+url.PathEscape(argStr(args, "name")), nil)
+		return out, true, err
+	case "match_voiceprints":
+		mid := argStr(args, "meeting_id")
+		out, err := s.daemonReq(ctx, http.MethodPost, "/api/meetings/"+url.PathEscape(mid)+"/voiceprints/match", nil)
+		return out, true, err
 	case "transcribe_meeting", "process_meeting":
 		mid := argStr(args, "meeting_id")
 		payload := map[string]any{
@@ -709,6 +716,24 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			return "", err
 		}
 		return mustJSON(info), nil
+	case "list_voiceprints":
+		vps, err := s.svc.Store.ListVoiceprints()
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(vps), nil
+	case "delete_voiceprint":
+		ok, err := s.svc.DeleteVoiceprint(argStr(args, "name"))
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(map[string]any{"deleted": ok, "name": argStr(args, "name")}), nil
+	case "match_voiceprints":
+		_, matches, err := s.svc.MatchMeetingVoiceprints(argStr(args, "meeting_id"))
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(matches), nil
 	case "list_devices":
 		return mustJSON(audio.ListAudioDevices()), nil
 	default:
@@ -800,7 +825,10 @@ func allTools() []toolDef {
 		{Name: "get_notes", Description: "Read saved structured meeting notes", InputSchema: objSchema(map[string]any{"meeting_id": str, "format": str}, "meeting_id")},
 		{Name: "save_notes", Description: "Persist structured notes/decisions/action items back into MeetNote", InputSchema: objSchema(map[string]any{"meeting_id": str, "overview": str, "markdown": str, "generated_by": str}, "meeting_id")},
 		{Name: "update_meeting", Description: "Update meeting title or tags", InputSchema: objSchema(map[string]any{"meeting_id": str, "title": str}, "meeting_id")},
-		{Name: "rename_speaker", Description: "Rename a speaker label across transcript and notes", InputSchema: objSchema(map[string]any{"meeting_id": str, "old_label": str, "new_label": str}, "meeting_id", "old_label", "new_label")},
+		{Name: "rename_speaker", Description: "Rename a speaker label across transcript and notes (automatically saves their voiceprint when given a real name)", InputSchema: objSchema(map[string]any{"meeting_id": str, "old_label": str, "new_label": str}, "meeting_id", "old_label", "new_label")},
+		{Name: "list_voiceprints", Description: "List all saved cross-meeting speaker voiceprints", InputSchema: empty},
+		{Name: "delete_voiceprint", Description: "Forget/delete a saved speaker voiceprint by name", InputSchema: objSchema(map[string]any{"name": str}, "name")},
+		{Name: "match_voiceprints", Description: "Match unlabeled speakers in an existing meeting against saved voiceprints", InputSchema: objSchema(map[string]any{"meeting_id": str}, "meeting_id")},
 		{Name: "search_meetings", Description: "Full-text FTS5 search across all transcripts, notes, bookmarks, and titles", InputSchema: objSchema(map[string]any{"query": str, "limit": integer}, "query")},
 		{Name: "list_open_action_items", Description: "List open (or all) action items across all meetings", InputSchema: objSchema(map[string]any{"owner": str, "include_done": boolean, "limit": integer})},
 		{Name: "update_action_item_status", Description: "Mark an action item as 'done' or 'open'", InputSchema: objSchema(map[string]any{"meeting_id": str, "index": integer, "status": str}, "meeting_id", "index")},

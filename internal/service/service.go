@@ -24,6 +24,7 @@ import (
 	"github.com/Aryaman-chandra/meetnote/internal/ml"
 	"github.com/Aryaman-chandra/meetnote/internal/models"
 	"github.com/Aryaman-chandra/meetnote/internal/storage"
+	"github.com/Aryaman-chandra/meetnote/internal/voiceprint"
 )
 
 type Event struct {
@@ -661,8 +662,176 @@ func (s *Service) RenameSpeaker(meetingID string, req models.RenameSpeakerReques
 	if err != nil {
 		return nil, err
 	}
+	// Automatically enroll/update the speaker's voiceprint ONLY when labeled with a real name
+	if vp, err := s.enrollVoiceprintFromDetail(detail, req.NewLabel); err == nil && vp != nil {
+		log.Printf("Enrolled voiceprint for '%s' (%.1fs, %d samples, backend=%s)", vp.Name, vp.SampleSeconds, vp.SampleCount, vp.Backend)
+		s.Emit("voiceprints_updated", map[string]any{"enrolled": vp})
+	} else if err != nil {
+		log.Printf("Skipped voiceprint enrollment for '%s': %v", req.NewLabel, err)
+	}
 	s.Emit("meeting_updated", detail.Meeting)
 	return detail, nil
+}
+
+func (s *Service) enrollVoiceprintFromDetail(detail *models.MeetingDetail, speakerName string) (*models.Voiceprint, error) {
+	cfg := s.GetConfig()
+	if !cfg.Diarization.VoiceprintEnabled || detail == nil {
+		return nil, nil
+	}
+	cleanName := strings.TrimSpace(speakerName)
+	if !voiceprint.IsEnrollableSpeakerName(cleanName) {
+		return nil, nil
+	}
+	if detail.Meeting.Audio.SystemPath == nil || *detail.Meeting.Audio.SystemPath == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(*detail.Meeting.Audio.SystemPath); err != nil {
+		return nil, nil
+	}
+	spans := voiceprint.CleanSpansForSpeaker(detail.Transcript, cleanName)
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	samples, err := voiceprint.LoadMono16kFloat(*detail.Meeting.Audio.SystemPath)
+	if err != nil {
+		return nil, err
+	}
+	emb, activeSec, err := voiceprint.ExtractEmbeddingFromSpans(samples, spans)
+	if err != nil {
+		return nil, err
+	}
+
+	existing, _ := s.Store.GetVoiceprint(cleanName)
+	var finalVP models.Voiceprint
+	if existing != nil && existing.Backend == voiceprint.BackendAcousticV1 && len(existing.Embedding) == len(emb) {
+		finalVP = models.Voiceprint{
+			Name:          cleanName,
+			Backend:       voiceprint.BackendAcousticV1,
+			Embedding:     voiceprint.MergeEmbeddings(existing.Embedding, existing.SampleSeconds, emb, activeSec),
+			SampleSeconds: math.Round((existing.SampleSeconds+activeSec)*100) / 100,
+			SampleCount:   existing.SampleCount + 1,
+			UpdatedAt:     models.UTCNow(),
+		}
+	} else {
+		finalVP = models.Voiceprint{
+			Name:          cleanName,
+			Backend:       voiceprint.BackendAcousticV1,
+			Embedding:     emb,
+			SampleSeconds: activeSec,
+			SampleCount:   1,
+			UpdatedAt:     models.UTCNow(),
+		}
+	}
+	saved, err := s.Store.UpsertVoiceprint(finalVP)
+	if err != nil {
+		return nil, err
+	}
+	return &saved, nil
+}
+
+func (s *Service) recognizeSystemSpeakers(sysAudioPath string, sysSegs []models.TranscriptSegment, cfg config.AppConfig) ([]models.TranscriptSegment, []voiceprint.MatchResult) {
+	if !cfg.Diarization.VoiceprintEnabled || len(sysSegs) == 0 || sysAudioPath == "" {
+		return sysSegs, nil
+	}
+	stored, err := s.Store.ListVoiceprints()
+	if err != nil || len(stored) == 0 {
+		return sysSegs, nil
+	}
+	enrolled := make([]voiceprint.StoredVoiceprint, 0, len(stored))
+	for _, vp := range stored {
+		enrolled = append(enrolled, voiceprint.StoredVoiceprint{
+			Name:          vp.Name,
+			Backend:       vp.Backend,
+			Embedding:     vp.Embedding,
+			SampleSeconds: vp.SampleSeconds,
+			SampleCount:   vp.SampleCount,
+		})
+	}
+
+	// Collect distinct unlabeled/generic speaker clusters on the remote track
+	clusters := make(map[string]struct{})
+	for _, seg := range sysSegs {
+		if seg.Track == "mic" {
+			continue
+		}
+		if !voiceprint.IsEnrollableSpeakerName(seg.Speaker) {
+			clusters[seg.Speaker] = struct{}{}
+		}
+	}
+	if len(clusters) == 0 {
+		return sysSegs, nil
+	}
+
+	samples, err := voiceprint.LoadMono16kFloat(sysAudioPath)
+	if err != nil {
+		return sysSegs, nil
+	}
+	clusterEmbs := make(map[string][]float64)
+	clusterSecs := make(map[string]float64)
+	for lbl := range clusters {
+		spans := voiceprint.CleanSpansForSpeaker(sysSegs, lbl)
+		if len(spans) == 0 {
+			continue
+		}
+		if emb, sec, err := voiceprint.ExtractEmbeddingFromSpans(samples, spans); err == nil {
+			clusterEmbs[lbl] = emb
+			clusterSecs[lbl] = sec
+		}
+	}
+	if len(clusterEmbs) == 0 {
+		return sysSegs, nil
+	}
+
+	matches := voiceprint.MatchClusters(clusterEmbs, clusterSecs, enrolled, voiceprint.BackendAcousticV1, cfg.Diarization.VoiceprintThreshold)
+	if len(matches) == 0 {
+		return sysSegs, nil
+	}
+	renameMap := make(map[string]string, len(matches))
+	for _, m := range matches {
+		renameMap[m.ClusterLabel] = m.MatchedName
+	}
+	out := append([]models.TranscriptSegment(nil), sysSegs...)
+	for i := range out {
+		if newName, ok := renameMap[out[i].Speaker]; ok {
+			out[i].Speaker = newName
+		}
+	}
+	return out, matches
+}
+
+func (s *Service) MatchMeetingVoiceprints(meetingID string) (*models.MeetingDetail, []voiceprint.MatchResult, error) {
+	detail, err := s.Store.GetDetail(meetingID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if detail == nil {
+		return nil, nil, fmt.Errorf("%w: meeting %s", storage.ErrNotFound, meetingID)
+	}
+	if detail.Meeting.Audio.SystemPath == nil || *detail.Meeting.Audio.SystemPath == "" {
+		return detail, []voiceprint.MatchResult{}, nil
+	}
+	_, matches := s.recognizeSystemSpeakers(*detail.Meeting.Audio.SystemPath, detail.Transcript, s.GetConfig())
+	for _, m := range matches {
+		updated, err := s.Store.RenameSpeaker(meetingID, m.ClusterLabel, m.MatchedName)
+		if err == nil && updated != nil {
+			detail = updated
+		}
+	}
+	if len(matches) > 0 {
+		s.Emit("meeting_updated", detail.Meeting)
+	}
+	return detail, matches, nil
+}
+
+func (s *Service) DeleteVoiceprint(name string) (bool, error) {
+	ok, err := s.Store.DeleteVoiceprint(name)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		s.Emit("voiceprints_updated", map[string]any{"deleted": name})
+	}
+	return ok, nil
 }
 
 func (s *Service) DeleteMeeting(meetingID string, deleteFiles bool) (bool, error) {
@@ -1134,6 +1303,20 @@ func (s *Service) ProcessMeeting(parentCtx context.Context, meetingID string, re
 				if len(sysSegs) > 0 && diarName != "none" && diarName != "" {
 					emit("diarizing", 0.65, fmt.Sprintf("Separating remote speakers (%s)...", diarName), nil)
 					sysSegs = ml.Diarize(ctx, *m.Audio.SystemPath, sysSegs, cfg, req.DiarizationProvider)
+				}
+				if len(sysSegs) > 0 && cfg.Diarization.VoiceprintEnabled {
+					emit("diarizing", 0.69, "Matching speakers against saved voiceprints...", nil)
+					var matches []voiceprint.MatchResult
+					sysSegs, matches = s.recognizeSystemSpeakers(*m.Audio.SystemPath, sysSegs, cfg)
+					if len(matches) > 0 {
+						var labels []string
+						for _, mt := range matches {
+							m.SpeakerMap[mt.ClusterLabel] = mt.MatchedName
+							labels = append(labels, fmt.Sprintf("%s (%.0f%%)", mt.MatchedName, mt.Similarity*100))
+						}
+						log.Printf("Voiceprint auto-matched in %s: %s", meetingID, strings.Join(labels, ", "))
+						emit("diarizing", 0.70, "Recognized voices: "+strings.Join(labels, ", "), nil)
+					}
 				}
 			}
 		}

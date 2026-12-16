@@ -185,7 +185,8 @@ Meetings & Processing:
   process <id> [flags]             Transcribe / diarize / summarize a meeting
   cancel <id>                      Cancel an actively running transcription/processing job
   import <file> [--title T]        Import external audio/video file
-  rename-speaker <id> <old> <new>  Rename a speaker label across transcript & notes
+  rename-speaker <id> <old> <new>  Rename a speaker label (auto-saves voiceprint)
+  voices [delete <name>|match <id>] List, delete, or apply saved speaker voiceprints
   search <query...>                Full-text FTS5 search across all meetings
   actions [--owner O] [--all]      List action items across all meetings
   decisions [query...]             List decisions across all meetings
@@ -721,6 +722,84 @@ func Run(args []string) int {
 			}
 		}
 		fmt.Printf("Renamed '%s' -> '%s' in meeting %s\n", oldL, newL, mid)
+		return 0
+
+	case "voices":
+		if len(rest) >= 2 && rest[0] == "delete" {
+			name := strings.Join(rest[1:], " ")
+			if dc.alive() {
+				if err := dc.do("DELETE", "/api/voiceprints/"+url.PathEscape(name), nil, nil); err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+			} else {
+				svc, err := service.New(cfgMgr)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				defer svc.Close()
+				ok, err := svc.DeleteVoiceprint(name)
+				if err != nil || !ok {
+					fmt.Fprintf(os.Stderr, "voiceprint not found: %s\n", name)
+					return 1
+				}
+			}
+			fmt.Printf("Deleted voiceprint: %s\n", name)
+			return 0
+		}
+		if len(rest) >= 2 && rest[0] == "match" {
+			mid := rest[1]
+			if dc.alive() {
+				var out map[string]any
+				if err := dc.do("POST", "/api/meetings/"+url.PathEscape(mid)+"/voiceprints/match", nil, &out); err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				printJSON(out["matches"])
+				return 0
+			}
+			svc, err := service.New(cfgMgr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			defer svc.Close()
+			_, matches, err := svc.MatchMeetingVoiceprints(mid)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			printJSON(matches)
+			return 0
+		}
+		var vps []models.Voiceprint
+		if dc.alive() {
+			if err := dc.do("GET", "/api/voiceprints", nil, &vps); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+		} else {
+			svc, err := service.New(cfgMgr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			defer svc.Close()
+			vps, err = svc.Store.ListVoiceprints()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		if len(vps) == 0 {
+			fmt.Println("No saved speaker voiceprints yet. Rename a remote speaker (e.g. Speaker 1 -> Monty) to enroll their voice.")
+			return 0
+		}
+		for _, vp := range vps {
+			fmt.Printf("%-20s %6.1fs  (%d samples)  [%s]  updated %s\n",
+				vp.Name, vp.SampleSeconds, vp.SampleCount, vp.Backend, vp.UpdatedAt.Local().Format("2006-01-02 15:04"))
+		}
 		return 0
 
 	case "search":

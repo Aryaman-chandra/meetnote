@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -224,5 +225,116 @@ func TestSkipMicUIAndProcessingExcludesMic(t *testing.T) {
 		SkipMic:     false,
 	}); err == nil {
 		t.Fatalf("expected SkipMic=false to attempt mic transcription and fail on bad STT provider")
+	}
+}
+
+func writeSynthVoiceWAV(t *testing.T, path string, f0, f1, f2, gain, durSec float64) {
+	t.Helper()
+	const sr = 16000
+	n := int(durSec * sr)
+	dataBytes := uint32(n * 2)
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataBytes))
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, dataBytes)
+	for i := 0; i < n; i++ {
+		tm := float64(i) / sr
+		var s float64
+		for h := 1; h <= 20; h++ {
+			freq := f0 * float64(h)
+			if freq >= 7500 {
+				break
+			}
+			w1 := math.Exp(-0.5 * math.Pow((freq-f1)/140.0, 2))
+			w2 := 0.7 * math.Exp(-0.5*math.Pow((freq-f2)/240.0, 2))
+			s += (0.15 + w1 + w2) * math.Sin(2*math.Pi*freq*tm)
+		}
+		v := gain * (s / 8.0)
+		if v > 1 {
+			v = 1
+		} else if v < -1 {
+			v = -1
+		}
+		_ = binary.Write(&buf, binary.LittleEndian, int16(v*32767))
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVoiceprintEnrollOnRenameAndAutoMatchNextMeeting(t *testing.T) {
+	svc, handler := setupTestService(t)
+
+	// Meeting 1: Speaker 1 (Monty's voice) speaks for 4s
+	m1Dir := filepath.Join(svc.Store.MeetingsDir, "vp-meet-1")
+	_ = os.MkdirAll(m1Dir, 0o755)
+	sys1 := filepath.Join(m1Dir, "system.wav")
+	writeSynthVoiceWAV(t, sys1, 115, 490, 1180, 0.75, 4.0)
+	_, err := svc.Store.SaveMeeting(models.Meeting{
+		ID: "vpmeet0001", Title: "Call 1", CreatedAt: models.UTCNow(),
+		Status: models.StatusTranscribed, Directory: m1Dir,
+		Audio: models.AudioFiles{SystemPath: &sys1}, SpeakerMap: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.Store.SaveTranscript("vpmeet0001", []models.TranscriptSegment{
+		{Start: 0.0, End: 4.0, Speaker: "Speaker 1", Track: "system", Text: "Hey this is Monty speaking."},
+	})
+
+	// Rename Speaker 1 -> "Monty" via REST API -> MUST auto-enroll Monty's voiceprint!
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/meetings/vpmeet0001/speakers/rename",
+		strings.NewReader(`{"old_label":"Speaker 1","new_label":"Monty"}`)))
+	if rec.Code != 200 {
+		t.Fatalf("rename failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify GET /api/voiceprints now contains "Monty"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/voiceprints", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"name":"Monty"`) {
+		t.Fatalf("expected Monty in /api/voiceprints, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Meeting 2: Monty speaks again at a different volume as unlabeled "Speaker 2"
+	m2Dir := filepath.Join(svc.Store.MeetingsDir, "vp-meet-2")
+	_ = os.MkdirAll(m2Dir, 0o755)
+	sys2 := filepath.Join(m2Dir, "system.wav")
+	writeSynthVoiceWAV(t, sys2, 116, 495, 1190, 0.30, 4.0)
+	_, _ = svc.Store.SaveMeeting(models.Meeting{
+		ID: "vpmeet0002", Title: "Call 2", CreatedAt: models.UTCNow(),
+		Status: models.StatusTranscribed, Directory: m2Dir,
+		Audio: models.AudioFiles{SystemPath: &sys2}, SpeakerMap: map[string]string{},
+	})
+	_, _ = svc.Store.SaveTranscript("vpmeet0002", []models.TranscriptSegment{
+		{Start: 0.0, End: 4.0, Speaker: "Speaker 2", Track: "system", Text: "Following up on yesterday's sprint."},
+	})
+
+	// Match voices on Meeting 2 via REST -> Speaker 2 auto-labeled "Monty"!
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/meetings/vpmeet0002/voiceprints/match", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"matched_name":"Monty"`) {
+		t.Fatalf("expected Speaker 2 to auto-match Monty, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	detail2, _ := svc.Store.GetDetail("vpmeet0002")
+	if detail2 == nil || len(detail2.Transcript) == 0 || detail2.Transcript[0].Speaker != "Monty" {
+		t.Fatalf("expected persisted transcript speaker 'Monty', got %+v", detail2)
+	}
+
+	// Delete Monty's voiceprint via REST -> confirm forgotten
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/voiceprints/Monty", nil))
+	if rec.Code != 200 {
+		t.Fatalf("delete voiceprint failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

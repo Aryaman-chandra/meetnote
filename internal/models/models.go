@@ -295,3 +295,12 @@ type BrowserRTCSignalRequest struct {
 	HasVideo bool    `json:"has_video"`
 	ICEState string  `json:"ice_state"`
 }
+
+type Voiceprint struct {
+	Name          string    `json:"name"`
+	Backend       string    `json:"backend"`
+	Embedding     []float64 `json:"-"`
+	SampleSeconds float64   `json:"sample_seconds"`
+	SampleCount   int       `json:"sample_count"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}

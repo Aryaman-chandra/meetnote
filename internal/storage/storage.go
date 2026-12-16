@@ -81,6 +81,15 @@ func (s *Store) initDB() error {
 			speaker UNINDEXED,
 			content
 		);
+
+		CREATE TABLE IF NOT EXISTS voiceprints (
+			name TEXT PRIMARY KEY COLLATE NOCASE,
+			backend TEXT NOT NULL,
+			embedding_json TEXT NOT NULL,
+			sample_seconds REAL NOT NULL DEFAULT 0.0,
+			sample_count INTEGER NOT NULL DEFAULT 1,
+			updated_at TEXT NOT NULL
+		);
 	`)
 	return err
 }
@@ -602,4 +611,101 @@ func (s *Store) Search(query string, limit int) ([]models.SearchResult, error) {
 		})
 	}
 	return results, nil
+}
+
+// ------------------------------------------------------------------
+// Cross-Meeting Speaker Voiceprints
+// ------------------------------------------------------------------
+
+func (s *Store) ListVoiceprints() ([]models.Voiceprint, error) {
+	rows, err := s.db.Query(`
+		SELECT name, backend, embedding_json, sample_seconds, sample_count, updated_at
+		FROM voiceprints
+		ORDER BY updated_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []models.Voiceprint{}
+	for rows.Next() {
+		var vp models.Voiceprint
+		var embJSON, updStr string
+		if err := rows.Scan(&vp.Name, &vp.Backend, &embJSON, &vp.SampleSeconds, &vp.SampleCount, &updStr); err != nil {
+			continue
+		}
+		_ = json.Unmarshal([]byte(embJSON), &vp.Embedding)
+		if t, err := time.Parse(time.RFC3339Nano, updStr); err == nil {
+			vp.UpdatedAt = t
+		} else if t, err := time.Parse(time.RFC3339, updStr); err == nil {
+			vp.UpdatedAt = t
+		}
+		out = append(out, vp)
+	}
+	return out, nil
+}
+
+func (s *Store) GetVoiceprint(name string) (*models.Voiceprint, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return nil, nil
+	}
+	var vp models.Voiceprint
+	var embJSON, updStr string
+	err := s.db.QueryRow(`
+		SELECT name, backend, embedding_json, sample_seconds, sample_count, updated_at
+		FROM voiceprints
+		WHERE name = ? COLLATE NOCASE
+	`, clean).Scan(&vp.Name, &vp.Backend, &embJSON, &vp.SampleSeconds, &vp.SampleCount, &updStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(embJSON), &vp.Embedding)
+	if t, err := time.Parse(time.RFC3339Nano, updStr); err == nil {
+		vp.UpdatedAt = t
+	}
+	return &vp, nil
+}
+
+func (s *Store) UpsertVoiceprint(vp models.Voiceprint) (models.Voiceprint, error) {
+	vp.Name = strings.TrimSpace(vp.Name)
+	if vp.Name == "" {
+		return vp, errors.New("voiceprint name cannot be empty")
+	}
+	if vp.UpdatedAt.IsZero() {
+		vp.UpdatedAt = models.UTCNow()
+	}
+	embBytes, err := json.Marshal(vp.Embedding)
+	if err != nil {
+		return vp, err
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO voiceprints (name, backend, embedding_json, sample_seconds, sample_count, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			name = excluded.name,
+			backend = excluded.backend,
+			embedding_json = excluded.embedding_json,
+			sample_seconds = excluded.sample_seconds,
+			sample_count = excluded.sample_count,
+			updated_at = excluded.updated_at
+	`, vp.Name, vp.Backend, string(embBytes), vp.SampleSeconds, vp.SampleCount, vp.UpdatedAt.Format(time.RFC3339Nano))
+	return vp, err
+}
+
+func (s *Store) DeleteVoiceprint(name string) (bool, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return false, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM voiceprints WHERE name = ? COLLATE NOCASE`, clean)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }

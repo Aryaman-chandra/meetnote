@@ -416,6 +416,42 @@ func NewHandler(svc *service.Service, shutdownCtx context.Context) http.Handler 
 		writeJSON(w, 200, stats)
 	})
 
+	// Cross-Meeting Speaker Voiceprints
+	mux.HandleFunc("GET /api/voiceprints", func(w http.ResponseWriter, _ *http.Request) {
+		vps, err := svc.Store.ListVoiceprints()
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, vps)
+	})
+
+	mux.HandleFunc("DELETE /api/voiceprints/{name}", func(w http.ResponseWriter, r *http.Request) {
+		deleted, err := svc.DeleteVoiceprint(r.PathValue("name"))
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if !deleted {
+			writeErr(w, 404, "voiceprint not found")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"deleted": true, "name": r.PathValue("name")})
+	})
+
+	mux.HandleFunc("POST /api/meetings/{id}/voiceprints/match", func(w http.ResponseWriter, r *http.Request) {
+		detail, matches, err := svc.MatchMeetingVoiceprints(r.PathValue("id"))
+		if errors.Is(err, storage.ErrNotFound) {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"detail": detail, "matches": matches})
+	})
+
 	mux.HandleFunc("POST /api/meetings/{id}/bookmarks", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		req, _ := decodeBody[models.AddBookmarkRequest](r)
