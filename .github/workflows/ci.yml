@@ -7,8 +7,36 @@ on:
     branches: ["main"]
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
+  go-test:
+    name: Go Core (Race Tests + Multi-OS Vet & Cross-Build)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Vet Linux, Windows, and macOS builds
+        run: |
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+      - name: Verify zero-CGO cross-compilation
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/meetnote-linux-amd64 ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/meetnote-windows-amd64.exe ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/meetnote-darwin-arm64 ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/meetnote-darwin-amd64 ./cmd/meetnote
+
+  python-test:
+    name: Python ML Worker (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

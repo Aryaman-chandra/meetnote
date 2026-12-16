@@ -292,7 +292,7 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 				"resources": map[string]any{},
 				"prompts":   map[string]any{},
 			},
-			"serverInfo": map[string]any{"name": "MeetNote", "version": "0.3.0-go"},
+			"serverInfo": map[string]any{"name": "MeetNote", "version": "0.3.0-beta.1"},
 			"instructions": "MeetNote records local meetings (dual-track mic + system speaker), diarizes remote speakers, and produces exact timestamped transcripts. Start with `get_latest_meeting` or `list_meetings`, use `get_context_window` to inspect moments, `rename_speaker` to label speakers, and `save_notes` to persist structured notes back into MeetNote.",
 		}, nil
 	case "ping":

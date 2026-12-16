@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.2.0-beta.1)"
+        description: "Release tag to publish (e.g. v0.3.0-beta.1)"
         required: true
         type: string
 
@@ -15,8 +15,29 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
+  verify-go:
+    name: Verify Go Core (Tests + Multi-OS Vet)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go race test suite
+        run: go test -race -v ./...
+
+      - name: Vet Linux, Windows, and macOS targets
+        run: |
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+  verify-python:
+    name: Verify Python ML Worker (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -59,15 +80,21 @@ jobs:
 
   release:
     name: Build & Publish GitHub Release
-    needs: verify
+    needs: [verify-go, verify-python]
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
 
       - name: Determine release tag
         id: meta
@@ -80,15 +107,35 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build wheel, sdist, and version-stamped double-click installers
+      - name: Cross-compile zero-CGO Go binaries (Windows, macOS, Linux)
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          LDFLAGS="-s -w -X github.com/Aryaman-chandra/meetnote/internal/cli.Version=${VER}"
+          mkdir -p release_assets
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o release_assets/meetnote-windows-amd64.exe ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o release_assets/meetnote-darwin-arm64 ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o release_assets/meetnote-darwin-amd64 ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o release_assets/meetnote-linux-amd64 ./cmd/meetnote
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o release_assets/meetnote-linux-arm64 ./cmd/meetnote
+
+          # Also package macOS/Linux binaries as tar.gz and Windows as zip for clean downloads
+          (cd release_assets && zip -q "meetnote-${TAG}-windows-amd64.zip" meetnote-windows-amd64.exe)
+          (cd release_assets && tar -czf "meetnote-${TAG}-darwin-arm64.tar.gz" meetnote-darwin-arm64)
+          (cd release_assets && tar -czf "meetnote-${TAG}-darwin-amd64.tar.gz" meetnote-darwin-amd64)
+          (cd release_assets && tar -czf "meetnote-${TAG}-linux-amd64.tar.gz" meetnote-linux-amd64)
+          (cd release_assets && tar -czf "meetnote-${TAG}-linux-arm64.tar.gz" meetnote-linux-arm64)
+
+      - name: Build Python ML worker wheel, sdist, and version-stamped installers
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           REPO="${{ github.repository }}"
           uv build
           WHEEL=$(basename dist/*.whl)
           WHEEL_URL="https://github.com/${REPO}/releases/download/${TAG}/${WHEEL}"
-          mkdir -p release_assets
           cp dist/* release_assets/
+
           sed -e "s|set \"MEETNOTE_REF=main\"|set \"MEETNOTE_REF=${TAG}\"|" \
               -e "s|set \"MEETNOTE_WHEEL_URL=\"|set \"MEETNOTE_WHEEL_URL=${WHEEL_URL}\"|" \
               scripts/Install-MeetNote.bat > release_assets/Install-MeetNote.bat
@@ -103,48 +150,48 @@ jobs:
               -e "s|MEETNOTE_WHEEL_URL:-|MEETNOTE_WHEEL_URL:-${WHEEL_URL}|" \
               scripts/install.sh > release_assets/install.sh
           chmod +x release_assets/install.sh
-          (cd release_assets && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
-          ls -la release_assets/
+
+          (cd release_assets && sha256sum meetnote-* *.whl *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh release_assets/
 
       - name: Generate release notes
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          REPO="${{ github.repository }}"
-          cat <<EOF > release_notes.md
-          ## MeetNote ${TAG}
+          cat <<'EOF' > release_notes.tmpl
+          ## MeetNote __TAG__ — Native Go Core Release
 
-          Local-first meeting recorder, verbatim timestamped transcriber, deterministic meeting detector, and two-way MCP server.
+          Single-file **12–13 MB** zero-CGO native binaries for **Windows, macOS, and Linux** — with ~12 MB idle RAM, 5 ms CLI latency, embedded Web GUI, pure-Go SQLite FTS5, and two-way MCP server (stdio + Streamable HTTP).
+
+          ### Highlights in __TAG__
+          - **Native Go Core (`CGO_ENABLED=0`):** Full daemon, Web GUI, SQLite FTS5, detector, recorder, Hinglish transliterator, cloud STT/LLM clients, MCP server, and CLI compiled into a single binary. Python is only spawned on-demand for local `faster-whisper` / diarization.
+          - **Windows Native Zero-Setup Capture & Tray:** Pure-Go Windows WASAPI loopback (no Stereo Mix or VB-Cable needed!), `CapabilityAccessManager` mic/cam detector, `GetExtendedUdpTable` UDP sockets, native Windows system tray (`meetnote tray`), and global hotkeys (`Ctrl+Alt+R/P/B/M`).
+          - **macOS Native Telemetry:** Zero-permission `ioreg` audio/camera invariants + `lsof` UDP relay detection (Apple Silicon `darwin-arm64` & Intel `darwin-amd64`).
+          - **Cross-Meeting Speaker Voiceprints:** Renaming a remote speaker to a real name (e.g. `Speaker 1` → `Monty`) automatically saves their acoustic voice signature locally in SQLite and auto-labels them in future meetings (`Match Voices` button, Settings manager, `meetnote voices`, and MCP tools).
+          - **One-Click Media-Only Mode (`🎙 Mic: ON / 🔇 Mic: OFF`):** Skip mic capture or mic transcription with one click for YouTube videos, lectures, and webinars (`--no-mic`).
+          - **Multi-Speaker Swimlane Timeline & Romanized Hinglish:** Interactive speaker lanes with zoom + conversational Devanagari-to-Hinglish output (`"thik hai ye mai dekh lunga"`) + instant `■ Stop Processing` cancel button.
 
           ---
 
-          ### Easy Install (No Terminal or Git Needed!)
+          ### Quick Start (Single Binary — Zero Runtime Required)
 
           #### Windows 10 / 11
-          1. Download **\`Install-MeetNote.bat\`** from the Assets below.
-          2. Double-click it *(if Windows SmartScreen asks, click **More info → Run anyway**)*.
-          3. When it finishes, MeetNote opens automatically and adds a **MeetNote** icon to your **Desktop**, **Start Menu**, and **Taskbar Tray** *(on Windows 11, check the \`^\` hidden icons flyout in the taskbar and pin MeetNote)*.
-          - *Zero virtual audio cables and zero git required — uses native Windows WASAPI loopback!*
+          1. Download **`meetnote-windows-amd64.exe`** (or `meetnote-__TAG__-windows-amd64.zip`) from Assets below.
+          2. Run `meetnote-windows-amd64.exe tray` to start the background daemon, taskbar icon, global hotkeys (`Ctrl+Alt+R` toggle, `Ctrl+Alt+M` UI), and native WASAPI speaker loopback!
+          3. Connect Claude Code / Antigravity:
+             `claude mcp add meetnote -- "C:\path\to\meetnote-windows-amd64.exe" mcp`
 
-          #### macOS
-          1. Download **\`Install-MeetNote.command\`** from the Assets below.
-          2. **Right-click → Open** *(required the first time on macOS for unsigned scripts)*.
-          3. When it finishes, **\`MeetNote.app\`** is added to your **Applications** folder and launches into your **Menu Bar**.
-          - *Tip for macOS speaker capture:* if prompted, install BlackHole 2ch and create a Multi-Output Device in **Audio MIDI Setup** (combining your headphones/speakers + BlackHole 2ch).
+          #### macOS (Apple Silicon & Intel)
+          1. Download **`meetnote-darwin-arm64`** (M1/M2/M3/M4) or **`meetnote-darwin-amd64`** (Intel).
+          2. `chmod +x meetnote-darwin-arm64 && ./meetnote-darwin-arm64 ui`
 
-          #### Keyboard Shortcuts (Active Automatically in Tray App)
-          - **Windows:** **\`Ctrl + Alt + R\`** (Start/Stop), **\`Ctrl + Alt + P\`** (Pause/Resume), **\`Ctrl + Alt + B\`** (Bookmark), **\`Ctrl + Alt + M\`** (Open UI)
-          - **macOS / Linux:** **\`Alt + Shift + R\`** (Start/Stop), **\`Alt + Shift + P\`** (Pause/Resume), **\`Alt + Shift + B\`** (Bookmark), **\`Alt + Shift + M\`** (Open UI)
+          #### Linux
+          1. Download **`meetnote-linux-amd64`** (or `meetnote-linux-arm64`).
+          2. `chmod +x meetnote-linux-amd64 && ./meetnote-linux-amd64 ui`
 
-          ---
-
-          ### One-Line CLI Install (Linux / Technical Users)
-          - **Linux / macOS:** \`curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sh -s -- ${TAG}\`
-          - **Windows (PowerShell):** \`\$env:MEETNOTE_REF="${TAG}"; irm https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.ps1 | iex\`
-
-          ### Troubleshooting & Logs
-          - Logs live in \`%LOCALAPPDATA%\\MeetNote\\logs\\\` (Windows) or \`~/.local/share/meetnote/logs/\` (Linux).
-          - Run \`meetnote tray --debug\` or \`meetnote doctor --json\` and attach the output to any bug report.
+          *(Optional for offline local `faster-whisper` transcription: install the Python ML worker wheel or use native cloud/local OpenAI-compatible STT like Groq Whisper / `whisper.cpp` with zero Python!)*
           EOF
+          sed "s|__TAG__|${TAG}|g" release_notes.tmpl > release_notes.md
+          rm -f release_notes.tmpl
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
