@@ -22,6 +22,7 @@ import (
 
 	"github.com/Aryaman-chandra/meetnote/internal/audio"
 	"github.com/Aryaman-chandra/meetnote/internal/config"
+	"github.com/Aryaman-chandra/meetnote/internal/desktop"
 	"github.com/Aryaman-chandra/meetnote/internal/detector"
 	"github.com/Aryaman-chandra/meetnote/internal/mcp"
 	"github.com/Aryaman-chandra/meetnote/internal/ml"
@@ -165,6 +166,8 @@ Usage:
 
 Daemon & UI:
   daemon [--host H] [--port P]     Run local HTTP daemon, detector, Web GUI & HTTP MCP
+  tray                             Run native system tray & global hotkeys (Windows)
+  hotkey                           Run global hotkey listener (Windows)
   mcp                              Run two-way MCP server over stdio (syncs with live daemon)
   ui                               Open Web GUI in browser (auto-starts daemon if needed)
 
@@ -242,6 +245,37 @@ func Run(args []string) int {
 		defer stop()
 		if err := srv.RunStdio(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "mcp stdio error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "tray", "hotkey":
+		if err := dc.ensureRunning(); err != nil {
+			fmt.Fprintf(os.Stderr, "error starting daemon: %v\n", err)
+			return 1
+		}
+		cb := desktop.TrayCallbacks{
+			OnOpenUI: func() { openBrowser(dc.baseURL) },
+			OnToggleRecording: func(skipMic bool) {
+				path := "/api/recording/toggle"
+				if skipMic {
+					path += "?skip_mic=true"
+				}
+				_ = dc.do("POST", path, nil, nil)
+			},
+			OnTogglePause: func() {
+				_ = dc.do("POST", "/api/recording/toggle-pause", nil, nil)
+			},
+			OnBookmark: func() {
+				_ = dc.do("POST", "/api/recording/bookmark", map[string]any{"label": ""}, nil)
+			},
+			HotkeyToggle:      cfg.Hotkey.ToggleRecording,
+			HotkeyOpenUI:      cfg.Hotkey.OpenUI,
+			HotkeyBookmark:    cfg.Hotkey.Bookmark,
+			HotkeyTogglePause: cfg.Hotkey.TogglePause,
+		}
+		if err := desktop.RunTray(cb, cmd == "tray"); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1
 		}
 		return 0

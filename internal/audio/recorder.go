@@ -288,11 +288,37 @@ func ArchiveWAVToOpus(wavPath string) string {
 	return ""
 }
 
+type trackCapturer interface {
+	alive() bool
+	pid() int
+	stop(timeout time.Duration)
+	errText() string
+}
+
 type captureHandle struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stderr *bytes.Buffer
 	done   chan struct{}
+}
+
+func (h *captureHandle) errText() string {
+	if h.stderr == nil {
+		return ""
+	}
+	return strings.TrimSpace(h.stderr.String())
+}
+
+func startTrackCapture(device, outPath string, sampleRate, channels int) (trackCapturer, error) {
+	if runtime.GOOS == "windows" {
+		switch strings.ToLower(strings.TrimSpace(device)) {
+		case "wasapi:loopback":
+			return startWindowsWASAPICapture(true, outPath, sampleRate, channels)
+		case "wasapi:mic":
+			return startWindowsWASAPICapture(false, outPath, sampleRate, channels)
+		}
+	}
+	return startFFmpegCapture(device, outPath, sampleRate, channels)
 }
 
 func startFFmpegCapture(device string, outPath string, sampleRate, channels int) (*captureHandle, error) {
@@ -387,7 +413,7 @@ type activeRecording struct {
 	segmentIndex      int
 	micDevice         string
 	sysDevice         string
-	handles           map[string]*captureHandle
+	handles           map[string]trackCapturer
 	micParts          []string
 	sysParts          []string
 }
@@ -471,12 +497,12 @@ func (r *Recorder) Status() models.RecordingStatus {
 	}
 }
 
-func (r *Recorder) startSegmentHandlesLocked(meetingDir string, segIdx int, micDev, sysDev string) (map[string]*captureHandle, string, string, error) {
-	handles := make(map[string]*captureHandle)
+func (r *Recorder) startSegmentHandlesLocked(meetingDir string, segIdx int, micDev, sysDev string) (map[string]trackCapturer, string, string, error) {
+	handles := make(map[string]trackCapturer)
 	var micPart, sysPart string
 	if micDev != "" {
 		micPart = filepath.Join(meetingDir, fmt.Sprintf("mic_part%d.wav", segIdx))
-		h, err := startFFmpegCapture(micDev, micPart, r.cfg.SampleRate, r.cfg.Channels)
+		h, err := startTrackCapture(micDev, micPart, r.cfg.SampleRate, r.cfg.Channels)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -484,7 +510,7 @@ func (r *Recorder) startSegmentHandlesLocked(meetingDir string, segIdx int, micD
 	}
 	if sysDev != "" {
 		sysPart = filepath.Join(meetingDir, fmt.Sprintf("system_part%d.wav", segIdx))
-		h, err := startFFmpegCapture(sysDev, sysPart, r.cfg.SampleRate, r.cfg.Channels)
+		h, err := startTrackCapture(sysDev, sysPart, r.cfg.SampleRate, r.cfg.Channels)
 		if err != nil {
 			for _, prev := range handles {
 				prev.stop(1 * time.Second)
@@ -498,7 +524,7 @@ func (r *Recorder) startSegmentHandlesLocked(meetingDir string, segIdx int, micD
 	var errs []string
 	for name, h := range handles {
 		if !h.alive() {
-			errs = append(errs, fmt.Sprintf("%s: %s", name, strings.TrimSpace(h.stderr.String())))
+			errs = append(errs, fmt.Sprintf("%s: %s", name, h.errText()))
 			delete(handles, name)
 		}
 	}
@@ -595,7 +621,7 @@ func (r *Recorder) Pause() (models.RecordingStatus, error) {
 	for _, h := range r.active.handles {
 		h.stop(4 * time.Second)
 	}
-	r.active.handles = map[string]*captureHandle{}
+	r.active.handles = map[string]trackCapturer{}
 	SendNotification("Recording Paused", fmt.Sprintf("%s (%s)", r.active.title, models.FormatTimestamp(r.active.accumulatedSec)), r.cfg.Notify, "normal")
 	return r.statusUnlocked(), nil
 }
@@ -642,7 +668,7 @@ func (r *Recorder) Stop() (StopResult, error) {
 	var wg sync.WaitGroup
 	for _, h := range handles {
 		wg.Add(1)
-		go func(ch *captureHandle) {
+		go func(ch trackCapturer) {
 			defer wg.Done()
 			ch.stop(4 * time.Second)
 		}(h)

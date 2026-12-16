@@ -16,7 +16,7 @@ import (
 	"github.com/Aryaman-chandra/meetnote/internal/models"
 )
 
-func BuildDefaultDetectors(cfg config.DetectorConfig, browserRTC *BrowserRTCSignalDetector) []Detector {
+func BuildDefaultDetectors(cfg config.DetectorConfig, browserRTC *BrowserRTCSignalDetector, getRecordingActive func() bool) []Detector {
 	rules := append([]NetworkRule(nil), BuiltinNetworkRules...)
 	for _, custom := range cfg.CustomRules {
 		var cidrs []netip.Prefix
@@ -47,8 +47,13 @@ func BuildDefaultDetectors(cfg config.DetectorConfig, browserRTC *BrowserRTCSign
 		&NetworkCIDRDetector{Rules: rules},
 		&ZoomProcessDetector{},
 	)
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		dets = append(dets, &PipeWireInvariantDetector{})
+	case "windows":
+		dets = append(dets, &WindowsTelemetryDetector{})
+	case "darwin":
+		dets = append(dets, &MacOSTelemetryDetector{GetRecordingActive: getRecordingActive})
 	}
 	return dets
 }
@@ -98,7 +103,7 @@ func NewManager(
 	return &Manager{
 		cfg:                cfg,
 		browserRTC:         brtc,
-		detectors:          BuildDefaultDetectors(cfg, brtc),
+		detectors:          BuildDefaultDetectors(cfg, brtc, getRecordingActive),
 		sm:                 NewStateMachine(cfg.EnterDebounceSeconds, cfg.ExitDebounceSeconds, cfg.FusionThreshold),
 		getRecordingActive: getRecordingActive,
 		getExcludedPIDs:    getExcludedPIDs,
@@ -115,7 +120,7 @@ func (m *Manager) UpdateConfig(cfg config.DetectorConfig) {
 	m.sm.EnterDebounce = time.Duration(max(0, cfg.EnterDebounceSeconds) * float64(time.Second))
 	m.sm.ExitDebounce = time.Duration(max(0, cfg.ExitDebounceSeconds) * float64(time.Second))
 	m.sm.Fusion.Threshold = max(0.05, cfg.FusionThreshold)
-	m.detectors = BuildDefaultDetectors(cfg, m.browserRTC)
+	m.detectors = BuildDefaultDetectors(cfg, m.browserRTC, m.getRecordingActive)
 	m.mu.Unlock()
 }
 

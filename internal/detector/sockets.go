@@ -165,53 +165,98 @@ func ReadActiveUDPSockets() []UDPSocketEntry {
 		return out
 	case "darwin":
 		return readMacOSUDPSockets()
+	case "windows":
+		return readWindowsUDPSockets()
 	default:
 		return nil
 	}
 }
 
+// ParseMacOSLsofUDP parses `lsof -nP -iUDP -F pcn` output into connected UDPSocketEntry values.
+func ParseMacOSLsofUDP(output string) []UDPSocketEntry {
+	var entries []UDPSocketEntry
+	var curPID *int
+	var curCmd string
+
+	sc := bufio.NewScanner(strings.NewReader(output))
+	for sc.Scan() {
+		line := sc.Text()
+		if len(line) < 2 {
+			continue
+		}
+		tag, val := line[0], line[1:]
+		switch tag {
+		case 'p':
+			if pid, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+				p := pid
+				curPID = &p
+			}
+		case 'c':
+			curCmd = strings.TrimSpace(val)
+		case 'n':
+			arrow := strings.Index(val, "->")
+			if arrow < 0 {
+				continue
+			}
+			localPart := val[:arrow]
+			remPart := val[arrow+2:]
+			var ipStr, portStr string
+			if strings.HasPrefix(remPart, "[") {
+				closeIdx := strings.Index(remPart, "]:")
+				if closeIdx < 0 {
+					continue
+				}
+				ipStr = remPart[1:closeIdx]
+				portStr = remPart[closeIdx+2:]
+			} else {
+				colonIdx := strings.LastIndex(remPart, ":")
+				if colonIdx < 0 {
+					continue
+				}
+				ipStr = remPart[:colonIdx]
+				portStr = remPart[colonIdx+1:]
+			}
+			remPort, err := strconv.Atoi(portStr)
+			if err != nil || remPort <= 0 {
+				continue
+			}
+			addr, err := netip.ParseAddr(ipStr)
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+				continue
+			}
+			localPort := 0
+			if c := strings.LastIndex(localPart, ":"); c >= 0 {
+				localPort, _ = strconv.Atoi(localPart[c+1:])
+			}
+			var pidCopy *int
+			if curPID != nil {
+				v := *curPID
+				pidCopy = &v
+			}
+			entries = append(entries, UDPSocketEntry{
+				RemoteIP:    addr.String(),
+				RemotePort:  remPort,
+				LocalPort:   localPort,
+				PID:         pidCopy,
+				ProcessName: curCmd,
+			})
+		}
+	}
+	return entries
+}
+
 func readMacOSUDPSockets() []UDPSocketEntry {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-iUDP").Output()
+	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-iUDP", "-F", "pcn").Output()
 	if err != nil {
 		return nil
 	}
-	var entries []UDPSocketEntry
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
-	for sc.Scan() {
-		line := sc.Text()
-		idx := strings.Index(line, "->")
-		if idx < 0 {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 9 {
-			continue
-		}
-		pid, _ := strconv.Atoi(fields[1])
-		rem := fields[len(fields)-1]
-		if arrow := strings.Index(rem, "->"); arrow >= 0 {
-			rem = rem[arrow+2:]
-		}
-		lastColon := strings.LastIndex(rem, ":")
-		if lastColon < 0 {
-			continue
-		}
-		ip := strings.Trim(rem[:lastColon], "[]")
-		port, err := strconv.Atoi(rem[lastColon+1:])
-		if err != nil || port <= 0 {
-			continue
-		}
-		pidCopy := pid
-		entries = append(entries, UDPSocketEntry{
-			RemoteIP:    ip,
-			RemotePort:  port,
-			PID:         &pidCopy,
-			ProcessName: fields[0],
-		})
-	}
-	return entries
+	return ParseMacOSLsofUDP(string(out))
 }
 
 func ListRunningProcesses() map[int]string {
@@ -249,6 +294,9 @@ func ListRunningProcesses() map[int]string {
 			}
 		}
 	case "windows":
+		if procs := listWindowsProcesses(); len(procs) > 0 {
+			return procs
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if raw, err := exec.CommandContext(ctx, "tasklist", "/FO", "CSV", "/NH").Output(); err == nil {

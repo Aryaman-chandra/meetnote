@@ -171,13 +171,27 @@ func listMacOSDevices() []models.AudioDevice {
 }
 
 func listWindowsDevices() []models.AudioDevice {
+	// Native zero-setup WASAPI loopback + default mic work out of the box with zero drivers!
+	devices := []models.AudioDevice{
+		{
+			Name:        "wasapi:mic",
+			Description: "Default Microphone (Windows WASAPI Native)",
+			Kind:        "source",
+			IsDefault:   true,
+			State:       "AVAILABLE",
+		},
+		{
+			Name:        "wasapi:loopback",
+			Description: "Default System Speakers — Zero-Setup Loopback (Windows WASAPI Native)",
+			Kind:        "monitor",
+			IsDefault:   true,
+			State:       "AVAILABLE",
+		},
+	}
 	if !HasFFmpeg() {
-		return []models.AudioDevice{}
+		return devices
 	}
 	_, stderr, _ := runQuick(4*time.Second, "ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy")
-	var devices []models.AudioDevice
-	firstMic := true
-	firstLoop := true
 	for _, line := range strings.Split(stderr, "\n") {
 		m := reDShowDev.FindStringSubmatch(line)
 		if len(m) != 2 {
@@ -187,20 +201,14 @@ func listWindowsDevices() []models.AudioDevice {
 		low := strings.ToLower(label)
 		isLoop := strings.Contains(low, "stereo mix") || strings.Contains(low, "cable output") || strings.Contains(low, "voicemeeter") || strings.Contains(low, "loopback")
 		kind := "source"
-		isDef := false
 		if isLoop {
 			kind = "monitor"
-			isDef = firstLoop
-			firstLoop = false
-		} else {
-			isDef = firstMic
-			firstMic = false
 		}
 		devices = append(devices, models.AudioDevice{
 			Name:        "audio=" + label,
-			Description: label,
+			Description: label + " (DirectShow)",
 			Kind:        kind,
-			IsDefault:   isDef,
+			IsDefault:   false,
 			State:       "AVAILABLE",
 		})
 	}
@@ -307,7 +315,7 @@ func Doctor(configPath, dataDir string) map[string]any {
 	backend := map[string]string{
 		"linux":   "PipeWire / PulseAudio (ffmpeg pulse)",
 		"darwin":  "macOS AVFoundation (ffmpeg avfoundation)",
-		"windows": "Windows DirectShow / WASAPI (ffmpeg dshow)",
+		"windows": "Windows Native WASAPI Loopback (zero-setup pure Go)",
 	}[runtime.GOOS]
 	if backend == "" {
 		backend = runtime.GOOS
