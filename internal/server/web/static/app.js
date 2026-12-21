@@ -510,6 +510,186 @@ function renderProgress(prog, meetingStatus = null) {
   $("progressText").textContent = prog.error ? `Failed: ${prog.error}` : prog.message || prog.stage;
 }
 
+function renderInlineMarkdown(text) {
+  if (!text) return "";
+  const codeSlots = [];
+  // 1. Protect inline `code` spans first so formatting chars inside code stay literal
+  let out = esc(String(text)).replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // 2. Markdown links [label](url) — allow only safe schemes
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    const trimmed = url.replace(/&amp;/g, "&").trim();
+    if (/^(https?:\/\/|mailto:)/i.test(trimmed)) {
+      return `<a href="${esc(trimmed)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    }
+    return label;
+  });
+
+  // 3. Clickable inline timestamps like [12:34] or [01:12:34]
+  out = out.replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (_, ts) => {
+    const secs = parseTimestampToSeconds(ts);
+    return `<button type="button" class="ts-pill" data-seek="${secs}" title="Jump to ${ts}">${ts}</button>`;
+  });
+
+  // 4. Bold + italic, bold, italic, strikethrough
+  out = out.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
+  out = out.replace(/(^|[\s(])_([^_\n]+)_(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
+  out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+
+  // 5. Restore protected code spans
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
+  return out;
+}
+
+function renderMarkdown(md) {
+  if (!md) return "";
+  const lines = String(md).replace(/\r\n?/g, "\n").split("\n");
+  const html = [];
+  let i = 0;
+
+  const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+  const splitTableRow = (line) => {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map((c) => c.trim());
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Blank line
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block ```
+    const fenceMatch = line.match(/^\s*```(.*)$/);
+    if (fenceMatch) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      html.push(`<pre class="md-code"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+      html.push("<hr />");
+      i += 1;
+      continue;
+    }
+
+    // ATX Heading (# ... ######)
+    const hMatch = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      html.push(`<h${lvl}>${renderInlineMarkdown(hMatch[2])}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      let tbl = "<table><thead><tr>";
+      for (const h of headers) tbl += `<th>${renderInlineMarkdown(h)}</th>`;
+      tbl += "</tr></thead><tbody>";
+      for (const r of rows) {
+        tbl += "<tr>";
+        for (let c = 0; c < headers.length; c++) {
+          tbl += `<td>${renderInlineMarkdown(r[c] || "")}</td>`;
+        }
+        tbl += "</tr>";
+      }
+      tbl += "</tbody></table>";
+      html.push(tbl);
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      html.push(`<blockquote>${renderMarkdown(qLines.join("\n"))}</blockquote>`);
+      continue;
+    }
+
+    // Unordered or task list (-, *, +)
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const content = lines[i].replace(/^\s*[-*+]\s+/, "");
+        const taskMatch = content.match(/^\[([ xX])\]\s+(.*)$/);
+        if (taskMatch) {
+          const checked = taskMatch[1].toLowerCase() === "x";
+          items.push(
+            `<li class="md-task${checked ? " done" : ""}"><input type="checkbox" ${checked ? "checked" : ""} disabled /><span>${renderInlineMarkdown(taskMatch[2])}</span></li>`
+          );
+        } else {
+          items.push(`<li>${renderInlineMarkdown(content)}</li>`);
+        }
+        i += 1;
+      }
+      html.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    // Ordered list (1. ...)
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const content = lines[i].replace(/^\s*\d+\.\s+/, "");
+        items.push(`<li>${renderInlineMarkdown(content)}</li>`);
+        i += 1;
+      }
+      html.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    // Paragraph (consume consecutive non-block lines)
+    const para = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\s*```/.test(lines[i]) &&
+      !/^\s*#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+    ) {
+      para.push(lines[i].trim());
+      i += 1;
+    }
+    html.push(`<p>${renderInlineMarkdown(para.join(" "))}</p>`);
+  }
+
+  return html.join("\n");
+}
+
 function renderNotes(meeting, transcript, notes) {
   const panel = $("notesPanel");
   if (!notes) {
@@ -542,7 +722,7 @@ function renderNotes(meeting, transcript, notes) {
     html += `
       <div class="notes-section">
         <h3>Overview</h3>
-        <div class="overview-box">${esc(notes.overview)}</div>
+        <div class="md-body md-inline-box">${renderMarkdown(notes.overview)}</div>
       </div>
     `;
   }
@@ -556,8 +736,8 @@ function renderNotes(meeting, transcript, notes) {
           <div style="display:flex;gap:10px;align-items:flex-start">
             <button class="ts-pill" data-seek="${parseTimestampToSeconds(d.timestamp)}">${esc(d.timestamp)}</button>
             <div>
-              <strong>${esc(d.decision)}</strong>${who}
-              ${d.rationale ? `<div class="muted" style="margin-top:4px">${esc(d.rationale)}</div>` : ""}
+              <strong>${renderInlineMarkdown(d.decision)}</strong>${who}
+              ${d.rationale ? `<div class="muted" style="margin-top:4px">${renderInlineMarkdown(d.rationale)}</div>` : ""}
             </div>
           </div>
         </div>
@@ -574,7 +754,7 @@ function renderNotes(meeting, transcript, notes) {
           <div style="display:flex;gap:10px;align-items:flex-start">
             <button class="ts-pill" data-seek="${parseTimestampToSeconds(a.timestamp)}">${esc(a.timestamp)}</button>
             <div>
-              <strong>${esc(a.task)}</strong>
+              <strong>${renderInlineMarkdown(a.task)}</strong>
               <div class="muted" style="margin-top:4px">
                 Owner: <strong>${esc(a.owner)}</strong>
                 ${a.deadline ? ` • Due: <strong>${esc(a.deadline)}</strong>` : ""}
@@ -594,13 +774,13 @@ function renderNotes(meeting, transcript, notes) {
       html += `
         <div class="topic-card">
           <div class="topic-head">
-            <span class="topic-title">${esc(t.title)}</span>
+            <span class="topic-title">${renderInlineMarkdown(t.title)}</span>
             <button class="ts-pill" data-seek="${parseTimestampToSeconds(t.start_time)}">${esc(range)}</button>
           </div>
-          ${t.summary ? `<div class="topic-summary">${esc(t.summary)}</div>` : ""}
+          ${t.summary ? `<div class="topic-summary">${renderInlineMarkdown(t.summary)}</div>` : ""}
           ${
             t.key_points?.length
-              ? `<ul class="topic-points">${t.key_points.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>`
+              ? `<ul class="topic-points">${t.key_points.map((p) => `<li>${renderInlineMarkdown(p)}</li>`).join("")}</ul>`
               : ""
           }
         </div>
@@ -617,8 +797,8 @@ function renderNotes(meeting, transcript, notes) {
           <div style="display:flex;gap:10px;align-items:flex-start">
             <button class="ts-pill" data-seek="${parseTimestampToSeconds(q.timestamp)}">${esc(q.timestamp)}</button>
             <div>
-              <strong>${esc(q.question)}</strong>
-              ${q.context ? `<div class="muted" style="margin-top:4px">${esc(q.context)}</div>` : ""}
+              <strong>${renderInlineMarkdown(q.question)}</strong>
+              ${q.context ? `<div class="muted" style="margin-top:4px">${renderInlineMarkdown(q.context)}</div>` : ""}
             </div>
           </div>
         </div>
@@ -628,10 +808,18 @@ function renderNotes(meeting, transcript, notes) {
   }
 
   if (notes.raw_markdown) {
+    const title = html ? "Additional Agent Notes" : "Detailed Notes";
     html += `
       <div class="notes-section">
-        <h3>${html ? "Additional Agent Notes" : "Agent Notes"}</h3>
-        <div class="raw-md">${esc(notes.raw_markdown)}</div>
+        <div class="notes-sec-head">
+          <h3>${title}</h3>
+          <div class="seg-toggle" id="mdViewToggle">
+            <button type="button" class="seg-toggle-btn active" data-md-mode="rendered">Rendered</button>
+            <button type="button" class="seg-toggle-btn" data-md-mode="raw">Raw MD</button>
+          </div>
+        </div>
+        <div id="notesMdRendered" class="md-body">${renderMarkdown(notes.raw_markdown)}</div>
+        <pre id="notesMdRaw" class="raw-md hidden">${esc(notes.raw_markdown)}</pre>
       </div>
     `;
   }
@@ -639,6 +827,16 @@ function renderNotes(meeting, transcript, notes) {
   panel.innerHTML = html;
   panel.querySelectorAll("[data-seek]").forEach((btn) => {
     btn.addEventListener("click", () => seekAudio(parseFloat(btn.dataset.seek)));
+  });
+  panel.querySelectorAll("#mdViewToggle [data-md-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.mdMode;
+      panel.querySelectorAll("#mdViewToggle [data-md-mode]").forEach((b) =>
+        b.classList.toggle("active", b.dataset.mdMode === mode)
+      );
+      $("notesMdRendered")?.classList.toggle("hidden", mode !== "rendered");
+      $("notesMdRaw")?.classList.toggle("hidden", mode !== "raw");
+    });
   });
 }
 
