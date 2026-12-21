@@ -194,11 +194,21 @@ def _cluster_embeddings_auto_k(
     min_speakers: int = 1,
     max_speakers: int = 6,
     single_speaker_dispersion_threshold: float = 0.14,
+    durations: list[float] | None = None,
+    min_centroid_cosine_distance: float = 0.24,
 ) -> list[int]:
     """
-    Cluster L2-normalized speaker embeddings using Agglomerative Clustering + Silhouette Auto-K.
-    Automatically stays at 1 speaker when all turns have tight intra-speaker cosine dispersion
-    (preventing false splits on 1-on-1 calls!).
+    Cluster L2-normalized speaker embeddings using Ward Agglomerative Clustering
+    with strict centroid-separation validation (preventing false multi-speaker splits
+    on 1-on-1 calls!).
+
+    Key safeguards:
+    - Never mean-centers embeddings before clustering (mean-centering a single speaker
+      shatters one voice around the origin and falsely inflates K up to max_speakers).
+    - Fits clusters on clean turns (>= 1.5s when enough exist) and assigns short turns
+      (< 1.5s backchannels) to their nearest surviving cluster centroid.
+    - Absorbs tiny outlier clusters (< max(2, 4% of turns)) and requires EVERY surviving
+      pair of clusters to have raw centroid cosine distance >= `min_centroid_cosine_distance`.
     """
     import numpy as np
     from scipy.cluster.hierarchy import fcluster, linkage  # type: ignore[import-not-found]
@@ -208,44 +218,96 @@ def _cluster_embeddings_auto_k(
     if n <= 1:
         return [1] * n
 
-    # Apply utterance-level Cepstral Mean/Variance Normalization across the meeting before L2-norm
-    centered = embeddings - np.mean(embeddings, axis=0, keepdims=True)
-    norms = np.linalg.norm(centered, axis=1, keepdims=True)
-    normed = np.where(norms > 1e-8, centered / np.maximum(norms, 1e-8), centered)
-
     raw_norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
     raw_normed = np.where(raw_norms > 1e-8, embeddings / np.maximum(raw_norms, 1e-8), embeddings)
+
     raw_dists = pdist(raw_normed, metric="cosine")
     if len(raw_dists) == 0 or float(np.percentile(raw_dists, 90)) < single_speaker_dispersion_threshold:
         if min_speakers <= 1:
             return [1] * n
 
-    dists = pdist(normed, metric="cosine")
-    dists = np.nan_to_num(dists, nan=0.0, posinf=1.0, neginf=0.0)
-    Z = linkage(dists, method="average")
-    dist_mat = squareform(dists)
+    # Fit clusters on longer, acoustically reliable turns (>= 1.5s) when available
+    if durations is not None and len(durations) == n:
+        dur_arr = np.asarray(durations, dtype=np.float32)
+        fit_mask = dur_arr >= 1.5
+        if int(np.sum(fit_mask)) >= max(6, min_speakers * 2):
+            fit_normed = raw_normed[fit_mask]
+        else:
+            fit_normed = raw_normed
+    else:
+        fit_normed = raw_normed
 
+    n_fit = len(fit_normed)
     lo = max(2, min_speakers)
-    hi = min(max(lo, max_speakers), n - 1)
+    hi = min(max(lo, max_speakers), n_fit - 1)
     if hi < 2:
         return [1] * n
 
+    # Ward linkage on L2-normalized vectors minimizes within-cluster cosine variance cleanly
+    Z = linkage(fit_normed, method="ward")
+    fit_dists = np.nan_to_num(pdist(fit_normed, metric="cosine"), nan=0.0, posinf=1.0, neginf=0.0)
+    fit_dist_mat = squareform(fit_dists)
+
+    min_cluster_size = 1 if n_fit < 12 else max(2, int(round(n_fit * 0.04)))
+
     best_k = 1
-    best_score = 0.18 if min_speakers <= 1 else -2.0  # Require clear cluster separation to split >1 speaker
-    best_labels = np.ones(n, dtype=int)
+    best_score = 0.16 if min_speakers <= 1 else -2.0
+    best_centroids = None
 
     for k in range(lo, hi + 1):
         cand = fcluster(Z, t=k, criterion="maxclust")
-        if len(np.unique(cand)) < 2:
+        uniq, cnts = np.unique(cand, return_counts=True)
+        major_ids = [int(u) for u, c in zip(uniq, cnts, strict=True) if int(c) >= min_cluster_size]
+        if len(major_ids) < 2:
             continue
-        score = _cosine_silhouette_score(dist_mat, cand)
+
+        # Compute L2-normalized centroids of major clusters
+        centroids = []
+        for u in major_ids:
+            c_vec = fit_normed[cand == u].mean(axis=0)
+            c_norm = float(np.linalg.norm(c_vec))
+            centroids.append(c_vec / max(c_norm, 1e-8))
+        cent_mat = np.vstack(centroids)
+
+        # Reassign any absorbed outlier points to nearest major centroid
+        sims = fit_normed @ cent_mat.T
+        clean_labels = np.argmax(sims, axis=1) + 1
+        if len(np.unique(clean_labels)) < 2:
+            continue
+
+        # Recompute centroids after outlier absorption and enforce minimum inter-speaker separation
+        final_cents = []
+        for cid in sorted(np.unique(clean_labels)):
+            c_vec = fit_normed[clean_labels == cid].mean(axis=0)
+            c_norm = float(np.linalg.norm(c_vec))
+            final_cents.append(c_vec / max(c_norm, 1e-8))
+        final_cent_mat = np.vstack(final_cents)
+
+        min_pair_dist = float("inf")
+        for i in range(len(final_cents)):
+            for j in range(i + 1, len(final_cents)):
+                cd = 1.0 - float(np.dot(final_cents[i], final_cents[j]))
+                if cd < min_pair_dist:
+                    min_pair_dist = cd
+
+        if min_speakers <= 1 and min_pair_dist < min_centroid_cosine_distance:
+            continue
+
+        score = _cosine_silhouette_score(fit_dist_mat, clean_labels)
         if score > best_score:
             best_score = score
-            best_k = k
-            best_labels = cand
+            best_k = len(final_cents)
+            best_centroids = final_cent_mat
 
+    if best_centroids is None or best_k <= 1:
+        logger.debug("Diarization auto-K stayed at k=1 (no split passed centroid separation %.2f)", min_centroid_cosine_distance)
+        return [1] * n
+
+    # Assign ALL segments (including short <1.5s backchannels) to their nearest cluster centroid
+    all_sims = raw_normed @ best_centroids.T
+    assigned = np.argmax(all_sims, axis=1) + 1
     logger.debug("Diarization auto-K selected k=%d (silhouette=%.3f)", best_k, best_score)
-    return [int(x) for x in best_labels]
+    return [int(x) for x in assigned]
 
 
 def _load_wav_mono_float32(audio_path: Path):
@@ -322,6 +384,7 @@ class LightweightDiarizationProvider(DiarizationProvider):
 
         features = []
         valid_indices = []
+        valid_durations = []
         for idx, seg in enumerate(segments):
             s0 = max(0, int(seg.start * rate))
             s1 = min(len(pcm), int(seg.end * rate))
@@ -329,6 +392,7 @@ class LightweightDiarizationProvider(DiarizationProvider):
             if vec is not None:
                 features.append(vec)
                 valid_indices.append(idx)
+                valid_durations.append(max(0.0, seg.end - seg.start))
 
         if len(features) < 2:
             return segments
@@ -338,6 +402,7 @@ class LightweightDiarizationProvider(DiarizationProvider):
             mat,
             min_speakers=config.diarization.min_speakers,
             max_speakers=config.diarization.max_speakers,
+            durations=valid_durations,
         )
 
         # Relabel sequentially by first appearance (Remote 1, Remote 2, ...)
