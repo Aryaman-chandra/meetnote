@@ -31,7 +31,7 @@ import (
 	"github.com/Aryaman-chandra/meetnote/internal/service"
 )
 
-var Version = "0.3.0-beta.1"
+var Version = "0.3.0-beta.2"
 
 type daemonClient struct {
 	baseURL string
